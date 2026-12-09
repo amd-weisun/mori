@@ -48,6 +48,7 @@
 #include <vector>
 
 #include "umbp/distributed/master/master_metadata_store_factory.h"
+#include "umbp/distributed/master/residency_events.h"
 #include "umbp/distributed/types.h"
 
 using namespace mori::umbp;
@@ -62,6 +63,7 @@ struct Opts {
   int keys = 50000;
   int batch = 32;
   double warmup_seconds = 1.0;
+  size_t residency_events = 0;  // 0: no residency event log
 };
 
 double DurUs(Clock::duration d) { return std::chrono::duration<double, std::micro>(d).count(); }
@@ -98,6 +100,8 @@ void Usage() {
                "  --warmup-seconds F (default 1)\n"
                "  --keys N           (default 50000)\n"
                "  --batch N          (default 32)\n"
+               "  --residency-events N (default 0) attach a residency event log keeping\n"
+               "                     N events, to measure its cost\n"
                "Backend is chosen via UMBP_METADATA_BACKEND / UMBP_REDIS_URI.\n");
 }
 
@@ -126,6 +130,8 @@ int main(int argc, char** argv) {
       o.keys = std::atoi(need());
     else if (a == "--batch")
       o.batch = std::atoi(need());
+    else if (a == "--residency-events")
+      o.residency_events = static_cast<size_t>(std::atoll(need()));
     else if (a == "-h" || a == "--help") {
       Usage();
       return 0;
@@ -146,12 +152,22 @@ int main(int argc, char** argv) {
     backend_name += "[" + std::string(uri ? uri : "tcp://127.0.0.1:6379") + "]";
   }
 
+  // Declared before the store so it outlives it (as in MasterServer).
+  std::unique_ptr<ResidencyEventLog> residency_log;
   std::unique_ptr<IMasterMetadataStore> store;
   try {
     store = MakeMasterMetadataStore();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "failed to build store: %s\n", e.what());
     return 2;
+  }
+  if (o.residency_events > 0) {
+    residency_log = std::make_unique<ResidencyEventLog>(o.residency_events);
+    if (!store->SetResidencyEventLog(residency_log.get())) {
+      std::fprintf(stderr, "this backend does not publish residency events\n");
+      return 2;
+    }
+    backend_name += "+residency_events";
   }
 
   // One node per thread so the heartbeat workload keeps a private monotonic seq
