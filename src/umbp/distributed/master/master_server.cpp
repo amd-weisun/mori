@@ -867,6 +867,12 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
   }
 
   void SetMetrics(mori::metrics::MetricsServer* metrics) { metrics_ = metrics; }
+  // Also called by the reaper, the one other path that removes live clients.
+  void UpdateClientCountMetric() {
+    if (!metrics_) return;
+    metrics_->setGauge(MORI_UMBP_METRIC_CLIENT_COUNT, MORI_UMBP_METRIC_CLIENT_COUNT_HELP,
+                       static_cast<double>(store_.AliveClientCount()));
+  }
   void SetEvictionManager(EvictionManager* eviction_manager) {
     eviction_manager_ = eviction_manager;
   }
@@ -876,12 +882,6 @@ class MasterServer::UMBPMasterServiceImpl final : public ::umbp::UMBPMaster::Ser
     if (eviction_manager_ == nullptr || node_id.empty()) return;
     eviction_manager_->SetPeerDriven(node_id,
                                      peer_driven && config_.advertise_peer_driven_eviction);
-  }
-
-  void UpdateClientCountMetric() {
-    if (!metrics_) return;
-    metrics_->setGauge(MORI_UMBP_METRIC_CLIENT_COUNT, MORI_UMBP_METRIC_CLIENT_COUNT_HELP,
-                       static_cast<double>(store_.AliveClientCount()));
   }
 
   void UpdateClientCapacityMetrics(const std::string& node_id,
@@ -1076,7 +1076,8 @@ void MasterServer::HitIndexGcLoop() {
 
 // ---------------------------------------------------------------------------
 //  Client-expiry reaper.  Lifted from ClientRegistry — only the schedule lives
-//  here; the per-tick action is one store_->ExpireStaleClients(cutoff) call.
+//  here; the per-tick action is one store_->ExpireStaleClients(cutoff) call,
+//  plus a client-count refresh when it expired anyone.
 // ---------------------------------------------------------------------------
 void MasterServer::StartReaper() {
   bool expected = false;
@@ -1114,6 +1115,7 @@ void MasterServer::ReaperLoop() {
       for (const auto& node_id : expired) {
         MORI_UMBP_WARN("[Reaper] Expired client: {}", node_id);
       }
+      if (!expired.empty()) service_->UpdateClientCountMetric();
     } catch (const std::exception& e) {
       MORI_UMBP_ERROR("[Reaper] metadata-store error: {}", e.what());
     }

@@ -190,6 +190,7 @@ operators can find them in one place.
 | `UMBP_IO_ENGINE_HOST` | `mori::io::IOEngine` listener host (typically `127.0.0.1`). |
 | `UMBP_IO_ENGINE_PORT` / `UMBP_IO_ENGINE_PORTS` | IO engine port (single port, or comma-separated list for multi-engine deployments). |
 | `UMBP_PEER_SERVICE_PORT` | Port `PeerServiceServer` should bind. |
+| `UMBP_STANDALONE_ADDRESS` | Where `umbp_standalone_server` listens for local engines, e.g. `unix:///run/umbp/standalone/umbp.grpc.sock`. Its first argument takes precedence; unset, it is `unix:///run/umbp/standalone/<UMBP_NODE_ID>.grpc.sock`. The directory is created `0700` and the socket `0600`, so engines must run as the server's user. |
 | `UMBP_CACHE_REMOTE_FETCHES` | `true`/`false`: locally re-cache blocks fetched from a remote peer. Set to `false` for clean throughput benchmarks where you want to measure raw remote-fetch cost. |
 
 ---

@@ -20,7 +20,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-// Two test suites:
+// Three test suites:
 //
 // 1. MasterClientMetricsTest — unit tests for MasterClient::AddCounter,
 //    SetGauge, and Observe buffering.  Uses a fake recording server that
@@ -31,6 +31,12 @@
 //    single-node PoolClient reports correct Put/Get byte counts (traffic=local)
 //    through the full pipeline: PoolClient → MasterClient buffer →
 //    ReportMetrics RPC → MasterServer → Prometheus HTTP endpoint.
+//
+// 3. MasterReaperMetricsTest — integration test verifying that the master's
+//    client count drops when the reaper expires a node that stopped
+//    heartbeating without unregistering.
+//
+// Suites 2 and 3 share RealMasterTest, a MasterServer with a Prometheus port.
 //
 // main() shortens the independently configured heartbeat and metrics intervals
 // before either suite constructs a client.
@@ -364,23 +370,18 @@ static double ParseMetricValue(const std::string& body, const std::string& name,
 constexpr size_t kLocalPageSize = 4096;
 constexpr size_t kLocalBufSize = 8 << 20;
 
-class PoolClientLocalByteTrackingTest : public ::testing::Test {
+// A real MasterServer with a Prometheus port, run on its own thread. Fixtures
+// adjust its configuration through ConfigureMaster().
+class RealMasterTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    src_ = std::malloc(kLocalPageSize);
-    dst_ = std::malloc(kLocalPageSize);
-    ASSERT_NE(src_, nullptr);
-    ASSERT_NE(dst_, nullptr);
-    std::memset(src_, 0xAB, kLocalPageSize);
-    std::memset(dst_, 0, kLocalPageSize);
-
-    // The master's gRPC port and the IO engine's port are requested as 0 and
-    // read back, so neither is reserved and released. metrics_port_ cannot be:
-    // MasterServerConfig takes it as a number, treats 0 as "no metrics server",
-    // and exposes no accessor for what it bound. Losing AllocPort's
-    // reserve-close-rebind race throws inside MetricsServer's constructor on
-    // the Run() thread, which is std::terminate rather than a test failure, so
-    // retry the whole server on a fresh port instead.
+    // The master's gRPC port is requested as 0 and read back, so it is never
+    // reserved and released. metrics_port_ cannot be: MasterServerConfig takes
+    // it as a number, treats 0 as "no metrics server", and exposes no accessor
+    // for what it bound. Losing AllocPort's reserve-close-rebind race throws
+    // inside MetricsServer's constructor on the Run() thread, which is
+    // std::terminate rather than a test failure, so retry the whole server on
+    // a fresh port instead.
     constexpr int kMaxAttempts = 8;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
       metrics_port_ = AllocPort();
@@ -390,6 +391,7 @@ class PoolClientLocalByteTrackingTest : public ::testing::Test {
       master_cfg.registry_config.heartbeat_ttl = std::chrono::seconds(1);
       master_cfg.listen_address = "0.0.0.0:0";
       master_cfg.metrics_port = metrics_port_;
+      ConfigureMaster(&master_cfg);
       master_ = std::make_unique<MasterServer>(std::move(master_cfg));
       run_failed_.store(false);
       server_thread_ = std::thread([this] {
@@ -422,11 +424,42 @@ class PoolClientLocalByteTrackingTest : public ::testing::Test {
     ASSERT_FALSE(run_failed_.load()) << "MasterServer::Run() kept failing to bind a metrics port";
     ASSERT_NE(master_->GetBoundPort(), 0);
     master_port_ = static_cast<uint16_t>(master_->GetBoundPort());
+  }
+
+  // Lets a fixture change the master's configuration before it starts.
+  virtual void ConfigureMaster(MasterServerConfig* /*config*/) {}
+
+  void TearDown() override {
+    if (master_) master_->Shutdown();
+    if (server_thread_.joinable()) server_thread_.join();
+  }
+
+  std::string MasterAddress() const { return "localhost:" + std::to_string(master_port_); }
+
+  uint16_t master_port_ = 0;
+  uint16_t metrics_port_ = 0;
+  std::unique_ptr<MasterServer> master_;
+  std::thread server_thread_;
+  std::atomic<bool> run_failed_{false};
+};
+
+class PoolClientLocalByteTrackingTest : public RealMasterTest {
+ protected:
+  void SetUp() override {
+    src_ = std::malloc(kLocalPageSize);
+    dst_ = std::malloc(kLocalPageSize);
+    ASSERT_NE(src_, nullptr);
+    ASSERT_NE(dst_, nullptr);
+    std::memset(src_, 0xAB, kLocalPageSize);
+    std::memset(dst_, 0, kLocalPageSize);
+
+    RealMasterTest::SetUp();
+    if (HasFatalFailure()) return;
 
     PoolClientConfig cfg;
     cfg.master_config.node_id = "node-local";
     cfg.master_config.node_address = "127.0.0.1";
-    cfg.master_config.master_address = "localhost:" + std::to_string(master_port_);
+    cfg.master_config.master_address = MasterAddress();
     cfg.io_engine.host = "0.0.0.0";
     cfg.io_engine.port = 0;
     cfg.dram_page_size = kLocalPageSize;
@@ -443,19 +476,13 @@ class PoolClientLocalByteTrackingTest : public ::testing::Test {
 
   void TearDown() override {
     if (client_) client_->Shutdown();
-    if (master_) master_->Shutdown();
-    if (server_thread_.joinable()) server_thread_.join();
+    RealMasterTest::TearDown();
     std::free(src_);
     std::free(dst_);
   }
 
-  uint16_t master_port_ = 0;
-  uint16_t metrics_port_ = 0;
   void* src_ = nullptr;
   void* dst_ = nullptr;
-  std::unique_ptr<MasterServer> master_;
-  std::thread server_thread_;
-  std::atomic<bool> run_failed_{false};
   std::unique_ptr<PoolClient> client_;
 };
 
@@ -829,6 +856,60 @@ TEST_F(PoolClientLogicalTierMetricsTest, PublishesCapacityPerLogicalTier) {
   // Only the entry tier takes new PUTs; cold is reachable by offload alone.
   EXPECT_EQ(ParseMetricValue(body, "mori_umbp_client_logical_tier_put_eligible", hot), 1.0);
   EXPECT_EQ(ParseMetricValue(body, "mori_umbp_client_logical_tier_put_eligible", cold), 0.0);
+}
+
+// ============================================================
+//  Suite 3: master client count after a reaper expiry (integration)
+//  Uses a real MasterServer with Prometheus metrics port.
+// ============================================================
+
+class MasterReaperMetricsTest : public RealMasterTest {
+ protected:
+  // Expire a node 2 s after its last heartbeat, checked every second.
+  void ConfigureMaster(MasterServerConfig* config) override {
+    config->registry_config.max_missed_heartbeats = 2;
+    config->registry_config.reaper_interval = std::chrono::seconds(1);
+  }
+
+  std::unique_ptr<MasterClient> Register(const std::string& node_id) {
+    UMBPMasterClientConfig cfg;
+    cfg.node_id = node_id;
+    cfg.node_address = "127.0.0.1";
+    cfg.master_address = MasterAddress();
+    auto client = std::make_unique<MasterClient>(cfg);
+    auto status = client->RegisterSelf({{TierType::DRAM, {1 << 20, 1 << 20}}});
+    EXPECT_TRUE(status.ok()) << status.error_message();
+    return client;
+  }
+
+  double ClientCount() const {
+    return ParseMetricValue(FetchPrometheusMetrics(metrics_port_), "mori_umbp_client_count", "");
+  }
+
+  void TearDown() override {
+    // Clients unregister on destruction, which needs the master still up.
+    clients_.clear();
+    RealMasterTest::TearDown();
+  }
+
+  std::vector<std::unique_ptr<MasterClient>> clients_;
+};
+
+// A server that dies without unregistering (OOM kill, lost node) is expired by
+// the reaper; mori_umbp_client_count must count it out then, not only on a
+// graceful UnregisterClient.
+TEST_F(MasterReaperMetricsTest, ReaperExpiryUpdatesClientCount) {
+  clients_.push_back(Register("stays"));
+  clients_.push_back(Register("crashes"));
+  clients_[0]->StartHeartbeat();  // "crashes" never heartbeats
+  EXPECT_EQ(ClientCount(), 2.0);
+
+  double count = -1;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline && (count = ClientCount()) != 1.0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  EXPECT_EQ(count, 1.0) << "the expired server is still counted";
 }
 
 }  // namespace

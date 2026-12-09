@@ -101,7 +101,8 @@ class MasterServer {
   // Client-expiry reaper.  Formerly owned by ClientRegistry; the schedule
   // (timer + cv) lives here now and the per-tick action is a single
   // store_->ExpireStaleClients(cutoff) call, where cutoff is on the
-  // system_clock basis so it's comparable to the records' last_heartbeat.
+  // system_clock basis so it's comparable to the records' last_heartbeat,
+  // plus a client-count refresh when it expired anyone.
   void StartReaper();
   void StopReaper();
   void ReaperLoop();

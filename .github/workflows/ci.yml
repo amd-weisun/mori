@@ -850,6 +850,26 @@ jobs:
                 --out-dir $GITHUB_WORKSPACE/umbp_prim_ci_results
             "
 
+      # The deployable images (master, storage server), built on the CI image.
+      # After the unit tests and the gate, so a smoke failure skips neither.
+      - name: Build UMBP service images
+        run: |
+          for target in umbp-master umbp-server; do
+            $CT build --network=host --build-arg BUILDER_IMAGE=$IMAGE \
+              -f docker/umbp/Dockerfile --target $target -t rocm/mori:$target-ci .
+          done
+
+      # Both images start: a master and two servers, which must register under
+      # their own identities; a stopped server must unregister, and a killed
+      # one must be expired. Host ports come from a run-specific base.
+      - name: UMBP service images start and register
+        run: |
+          CONTAINER_RUNTIME=$CT UMBP_SMOKE_PREFIX=umbp_smoke_${{ github.run_id }} \
+          UMBP_SMOKE_PORT_BASE=$((20000 + ${{ github.run_id }} % 500 * 20)) \
+          MORI_RDMA_DEVICES=${{ matrix.rdma_devices }} \
+          MORI_RDMA_SL=${{ matrix.rdma_sl }} MORI_RDMA_TC=${{ matrix.rdma_tc }} \
+            timeout 600 ./docker/umbp/smoke_test.sh rocm/mori:umbp-master-ci rocm/mori:umbp-server-ci
+
       - name: Upload primitive gate results
         if: always()
         uses: actions/upload-artifact@v4
@@ -864,6 +884,8 @@ jobs:
         run: |
           $CT exec $CONTAINER chown -R $(id -u):$(id -g) $GITHUB_WORKSPACE 2>/dev/null || true
           $CT rm -f $CONTAINER || true
+          # This run's smoke-test containers, if the smoke step was cut short.
+          $CT ps -aq --filter name=umbp_smoke_${{ github.run_id }}- | xargs -r $CT rm -f || true
 
   internode-test:
     name: mori internode test (${{ matrix.platform }})
