@@ -83,6 +83,51 @@ std::chrono::system_clock::time_point FromEpochMs(int64_t ms) {
   return std::chrono::system_clock::time_point(std::chrono::milliseconds(ms));
 }
 
+// One block hash (HGETALL reply): location fields "l|<node>|<tier>[|<logical>]"
+// -> size, plus the _created/_lacc/_acnt/_lease meta (epoch ms / count).
+BlockInspection DecodeBlockHash(const RespValue& r) {
+  BlockInspection out;
+  if (!r.is_array()) return out;
+  for (size_t i = 0; i + 1 < r.elements.size(); i += 2) {
+    const std::string& f = r.elements[i].str;
+    const std::string& v = r.elements[i + 1].str;
+    if (f.rfind("l|", 0) != 0) {
+      try {
+        if (f == "_created") {
+          out.metrics.created_at = FromEpochMs(std::stoll(v));
+        } else if (f == "_lacc") {
+          out.metrics.last_accessed_at = FromEpochMs(std::stoll(v));
+        } else if (f == "_acnt") {
+          out.metrics.access_count = std::stoull(v);
+        } else if (f == "_lease") {
+          out.lease_expiry = FromEpochMs(std::stoll(v));
+        }
+      } catch (...) {
+      }
+      continue;
+    }
+    const std::string rest = f.substr(2);
+    const size_t sep = rest.find('|');
+    if (sep == std::string::npos) continue;
+    Location loc;
+    loc.node_id = rest.substr(0, sep);
+    const std::string tier_and_logical = rest.substr(sep + 1);
+    const size_t logical_sep = tier_and_logical.find('|');
+    const std::string tier_text = tier_and_logical.substr(0, logical_sep);
+    if (logical_sep != std::string::npos) {
+      loc.logical_tier = tier_and_logical.substr(logical_sep + 1);
+    }
+    try {
+      loc.tier = static_cast<TierType>(std::stoi(tier_text));
+      loc.size = std::stoull(v);
+    } catch (...) {
+      continue;
+    }
+    out.locations.push_back(std::move(loc));
+  }
+  return out;
+}
+
 // caps: "tier:total:avail:max_alloc;tier:total:avail:max_alloc;..."
 // Decode also accepts the legacy three-field form.
 std::string EncodeCaps(const std::map<TierType, TierCapacity>& caps) {
@@ -729,30 +774,17 @@ std::size_t RedisMasterMetadataStore::GarbageCollectHits(
 std::vector<Location> RedisMasterMetadataStore::LookupBlock(const std::string& key) const {
   ScopedStoreOp _op(metrics_, "LookupBlock");
   RespValue r = client_for_shard(keys_.ShardOf(key)).Command({"HGETALL", keys_.Block(key)});
-  std::vector<Location> out;
-  if (!r.is_array()) return out;
-  for (size_t i = 0; i + 1 < r.elements.size(); i += 2) {
-    const std::string& f = r.elements[i].str;
-    if (f.rfind("l|", 0) != 0) continue;
-    const std::string rest = f.substr(2);
-    const size_t sep = rest.find('|');
-    if (sep == std::string::npos) continue;
-    Location loc;
-    loc.node_id = rest.substr(0, sep);
-    const std::string tier_and_logical = rest.substr(sep + 1);
-    const size_t logical_sep = tier_and_logical.find('|');
-    const std::string tier_text = tier_and_logical.substr(0, logical_sep);
-    if (logical_sep != std::string::npos) {
-      loc.logical_tier = tier_and_logical.substr(logical_sep + 1);
-    }
-    try {
-      loc.tier = static_cast<TierType>(std::stoi(tier_text));
-      loc.size = std::stoull(r.elements[i + 1].str);
-    } catch (...) {
-      continue;
-    }
-    out.push_back(std::move(loc));
-  }
+  return DecodeBlockHash(r).locations;
+}
+
+std::optional<BlockInspection> RedisMasterMetadataStore::InspectBlock(
+    const std::string& key) const {
+  ScopedStoreOp _op(metrics_, "InspectBlock");
+  // HGETALL only: the lease/access fields are read, never written.
+  RespValue r = client_for_shard(keys_.ShardOf(key)).Command({"HGETALL", keys_.Block(key)});
+  if (r.is_error()) throw std::runtime_error("[RedisStore] InspectBlock: " + r.str);
+  BlockInspection out = DecodeBlockHash(r);
+  if (out.locations.empty()) return std::nullopt;
   return out;
 }
 
@@ -952,6 +984,8 @@ RedisMasterMetadataStore::EnumerateEvictionCandidates(
 
 std::optional<ClientRecord> RedisMasterMetadataStore::GetClient(const std::string& node_id) const {
   RespValue r = control().Command({"HGETALL", keys_.Node(node_id)});
+  // An error reply is a store failure, not an absent node.
+  if (r.is_error()) throw std::runtime_error("[RedisStore] GetClient: " + r.str);
   if (!r.is_array() || r.elements.empty()) return std::nullopt;
   return DecodeRecord(node_id, FlatToMap(r));
 }

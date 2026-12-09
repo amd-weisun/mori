@@ -981,6 +981,23 @@ void MasterServer::Run() {
     metrics_server_->setGauge(MORI_UMBP_METRIC_CLIENT_COUNT, MORI_UMBP_METRIC_CLIENT_COUNT_HELP,
                               0.0);
     MORI_UMBP_INFO("[Master] Metrics server listening on port {}", config_.metrics_port);
+
+    admin_ =
+        std::make_unique<MasterAdmin>(*store_, config_.registry_config, HeartbeatIntervalDivisor());
+    metrics_server_->setRouteHandler(
+        [admin = admin_.get()](std::string_view method, std::string_view target,
+                               mori::metrics::MetricsServer::HttpResponse* out) {
+          AdminResponse response;
+          if (!admin->Handle(method, target, std::chrono::system_clock::now(), &response)) {
+            return false;
+          }
+          out->status = response.status;
+          out->content_type = "application/json";
+          out->body = std::move(response.body);
+          return true;
+        });
+    MORI_UMBP_INFO("[Master] Read-only admin API on http://0.0.0.0:{}/admin/v1",
+                   config_.metrics_port);
   }
 
   StartReaper();

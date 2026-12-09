@@ -437,6 +437,65 @@ TEST_P(RedisStoreTest, RouteGetBumpsAccessOnlyForTouchedKeys) {
   EXPECT_EQ(MetaField("hit", "_acnt"), 2);
 }
 
+// InspectBlock (admin key query) reports locations plus the lease/access meta
+// and writes nothing: repeated inspection leaves _acnt/_lacc/_lease alone.
+TEST_P(RedisStoreTest, InspectBlockReadsMetaWithoutTouchingIt) {
+  ASSERT_TRUE(store_->RegisterClient(MakeReg("n1"), now_, 30s));
+  ASSERT_TRUE(store_->RegisterClient(MakeReg("n2"), now_, 30s));
+  ASSERT_EQ(store_
+                ->ApplyHeartbeat("n1", 1, now_, {},
+                                 {{KvEvent::Kind::ADD, "k", TierType::DRAM, 4096},
+                                  {KvEvent::Kind::ADD, "k", TierType::SSD, 4096}},
+                                 false)
+                .status,
+            HeartbeatResult::APPLIED);
+  ASSERT_EQ(store_
+                ->ApplyHeartbeat("n2", 1, now_, {},
+                                 {{KvEvent::Kind::ADD, "k", TierType::DRAM, 4096}}, false)
+                .status,
+            HeartbeatResult::APPLIED);
+  EXPECT_FALSE(store_->InspectBlock("missing").has_value());
+
+  auto fresh = store_->InspectBlock("k");
+  ASSERT_TRUE(fresh.has_value());
+  EXPECT_GT(fresh->metrics.created_at.time_since_epoch().count(), 0);
+  EXPECT_EQ(fresh->locations.size(), 3u);
+  EXPECT_EQ(fresh->metrics.access_count, 0u);
+  EXPECT_EQ(fresh->lease_expiry.time_since_epoch().count(), 0);
+
+  store_->BatchLookupBlockForRouteGet({"k"}, {}, now_, 10s);
+  const long long acnt = MetaField("k", "_acnt");
+  const long long lacc = MetaField("k", "_lacc");
+  const long long lease = MetaField("k", "_lease");
+  ASSERT_EQ(acnt, 1);
+
+  for (int i = 0; i < 10; ++i) {
+    auto b = store_->InspectBlock("k");
+    ASSERT_TRUE(b.has_value());
+    EXPECT_EQ(b->metrics.access_count, 1u);
+    EXPECT_EQ(
+        std::chrono::duration_cast<std::chrono::milliseconds>(b->lease_expiry.time_since_epoch())
+            .count(),
+        lease);
+  }
+  EXPECT_EQ(MetaField("k", "_acnt"), acnt);
+  EXPECT_EQ(MetaField("k", "_lacc"), lacc);
+  EXPECT_EQ(MetaField("k", "_lease"), lease);
+}
+
+// A RESP error reply is a store failure, not "no such node": the admin API
+// answers 503 for a throw but 404 for nullopt.
+TEST_P(RedisStoreTest, GetClientThrowsOnErrorReply) {
+  ASSERT_NE(probe_, nullptr);
+  redis::KeySchema schema =
+      block_tags_.empty() ? redis::KeySchema(ns_, NumShards()) : redis::KeySchema(ns_, block_tags_);
+  // A node key holding a string makes HGETALL answer -WRONGTYPE.
+  ASSERT_FALSE(probe_->Command({"SET", schema.Node("broken"), "x"}).is_error());
+  EXPECT_FALSE(store_->GetClient("absent").has_value());
+  EXPECT_THROW(store_->GetClient("broken"), std::runtime_error);
+  probe_->Command({"DEL", schema.Node("broken")});
+}
+
 TEST_P(RedisStoreTest, HeartbeatSeqGapAndUnknown) {
   EXPECT_EQ(store_->ApplyHeartbeat("ghost", 1, now_, {}, {}, false).status,
             HeartbeatResult::UNKNOWN);

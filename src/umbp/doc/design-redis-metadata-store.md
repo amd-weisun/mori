@@ -333,6 +333,7 @@ Legend: **RT** = round trips. **P** = pipeline. **L** = single Lua `EVALSHA`.
 | `GetClient` | `HGETALL H:node:<id>` + decode | 1 |
 | `GetClientTags` | `HGET H:node:<id> tags` | 1 |
 | `LookupBlock` | `HGETALL H:block:<key>`, project location fields (no lease/access) | 1 |
+| `InspectBlock` | `HGETALL H:block:<key>`: location fields plus `_created`/`_lacc`/`_acnt`/`_lease`, read only (admin key query) | 1 |
 
 ### 5.2 Hot write path
 

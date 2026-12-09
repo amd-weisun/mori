@@ -45,9 +45,14 @@
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -333,6 +338,258 @@ TEST_F(PrometheusMetricsServerTest, MultipleScrapes) {
     auto body = scrape();
     EXPECT_NE(body.find("stable_gauge 7"), std::string::npos);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Request framing and the route handler
+// ---------------------------------------------------------------------------
+
+// Connects with a client-side receive timeout, so a server that never
+// answers fails the test instead of hanging it. -1 on failure.
+static int connectTo(int port) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  timeval tv{10, 0};
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));  // bounds connect() too
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+// Sends the request in `pieces`, 100 ms apart (one TCP segment each), and
+// returns the whole response ("" when none arrived).
+static std::string httpPieces(int port, const std::vector<std::string>& pieces) {
+  int fd = connectTo(port);
+  if (fd < 0) return "";
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ::send(fd, pieces[i].data(), pieces[i].size(), MSG_NOSIGNAL);
+  }
+  std::string response;
+  char buf[4096];
+  ssize_t n;
+  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+    response.append(buf, static_cast<std::size_t>(n));
+  }
+  ::close(fd);
+  return response;
+}
+
+// A route handler that echoes the method and target.
+static bool echoRoute(std::string_view method, std::string_view target,
+                      MetricsServer::HttpResponse* out) {
+  out->content_type = "application/json";
+  out->body = std::string(method) + " " + std::string(target);
+  return true;
+}
+
+TEST_F(PrometheusMetricsServerTest, RouteHandlerServesNonMetricsTargets) {
+  server_->setRouteHandler(echoRoute);
+  auto raw = scrapeRaw("/admin/v1/key?key=a%2Fb");
+  EXPECT_NE(httpStatus(raw).find("200"), std::string::npos) << raw;
+  EXPECT_NE(raw.find("Content-Type: application/json"), std::string::npos) << raw;
+  EXPECT_EQ(httpBody(raw), "GET /admin/v1/key?key=a%2Fb");
+  // /metrics stays the server's own.
+  EXPECT_NE(httpStatus(scrapeRaw("/metrics")).find("200"), std::string::npos);
+}
+
+TEST_F(PrometheusMetricsServerTest, RemovedRouteHandlerFallsBackTo404) {
+  server_->setRouteHandler(echoRoute);
+  server_->setRouteHandler(nullptr);
+  EXPECT_NE(httpStatus(scrapeRaw("/admin/v1/key?key=k")).find("404"), std::string::npos);
+}
+
+TEST_F(PrometheusMetricsServerTest, ThrowingRouteHandlerIs500) {
+  server_->setRouteHandler(
+      [](std::string_view, std::string_view, MetricsServer::HttpResponse*) -> bool {
+        throw std::runtime_error("boom");
+      });
+  auto raw = scrapeRaw("/admin/v1/nodes");
+  EXPECT_NE(httpStatus(raw).find("500"), std::string::npos) << raw;
+  EXPECT_NE(httpBody(raw).find("boom"), std::string::npos) << raw;
+}
+
+TEST_F(PrometheusMetricsServerTest, RequestLineSplitAcrossSegments) {
+  server_->setRouteHandler(echoRoute);
+  auto raw = httpPieces(port_, {"GET /admin/v1/no", "de?node_id=n HTTP/1.0\r\n\r\n"});
+  EXPECT_NE(httpStatus(raw).find("200"), std::string::npos) << raw;
+  EXPECT_EQ(httpBody(raw), "GET /admin/v1/node?node_id=n");
+}
+
+TEST_F(PrometheusMetricsServerTest, RequestLineOver16KiBIs414) {
+  server_->setRouteHandler(echoRoute);
+  // Far past the limit, and just past it with the newline in the same read.
+  for (size_t length : {size_t{100000}, size_t{16 * 1024 + 100}}) {
+    auto raw = httpPieces(port_, {"GET /" + std::string(length, 'k') + " HTTP/1.0\r\n\r\n"});
+    EXPECT_NE(httpStatus(raw).find("414"), std::string::npos)
+        << length << ": " << raw.substr(0, 80);
+  }
+  // At the limit it is served.
+  const std::string target = "/" + std::string(16 * 1024 - 20, 'k');
+  auto raw = httpPieces(port_, {"GET " + target + " HTTP/1.0\r\n\r\n"});
+  EXPECT_NE(httpStatus(raw).find("200"), std::string::npos) << raw.substr(0, 80);
+}
+
+TEST_F(PrometheusMetricsServerTest, IdleConnectionDoesNotBlockOtherRequests) {
+  // A port probe that connects and never sends must not hold the server.
+  int idle = connectTo(port_);
+  ASSERT_GE(idle, 0);
+  const auto t0 = std::chrono::steady_clock::now();
+  auto raw = httpPieces(port_, {"GET /metrics HTTP/1.0\r\n\r\n"});
+  EXPECT_NE(httpStatus(raw).find("200"), std::string::npos);
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(6));
+  ::close(idle);
+}
+
+TEST_F(PrometheusMetricsServerTest, SlowDripRequestDoesNotBlockOtherRequests) {
+  // One byte a second never trips a per-read timeout; the whole request must
+  // still be bounded, or it holds its connection slot forever.
+  int slow = connectTo(port_);
+  ASSERT_GE(slow, 0);
+  std::atomic<bool> stop{false};
+  std::thread drip([&] {
+    const std::string request = "GET /metrics HTTP/1.0\r\n\r\n";
+    for (size_t i = 0; i < request.size() && !stop; ++i) {
+      if (::send(slow, &request[i], 1, MSG_NOSIGNAL) <= 0) break;
+      for (int t = 0; t < 10 && !stop; ++t) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const auto t0 = std::chrono::steady_clock::now();
+  auto raw = httpPieces(port_, {"GET /metrics HTTP/1.0\r\n\r\n"});
+  const auto waited = std::chrono::steady_clock::now() - t0;
+  stop = true;
+  drip.join();
+  ::close(slow);
+  EXPECT_NE(httpStatus(raw).find("200"), std::string::npos);
+  EXPECT_LT(waited, std::chrono::seconds(6));
+}
+
+TEST_F(PrometheusMetricsServerTest, StalledReaderDoesNotBlockOtherRequests) {
+  // A client that asks for a large response and then stops reading fills the
+  // socket buffers; the write must be bounded too, or it holds its connection
+  // slot forever.
+  server_->setRouteHandler(
+      [](std::string_view, std::string_view target, MetricsServer::HttpResponse* out) {
+        if (target != "/big") return false;
+        out->body.assign(64u << 20, 'x');
+        return true;
+      });
+  int stalled = connectTo(port_);
+  ASSERT_GE(stalled, 0);
+  int small = 4096;
+  ::setsockopt(stalled, SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+  const std::string request = "GET /big HTTP/1.0\r\n\r\n";
+  ASSERT_GT(::send(stalled, request.data(), request.size(), MSG_NOSIGNAL), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));  // the write is under way
+  const auto t0 = std::chrono::steady_clock::now();
+  auto raw = httpPieces(port_, {"GET /metrics HTTP/1.0\r\n\r\n"});
+  const auto waited = std::chrono::steady_clock::now() - t0;
+  ::close(stalled);
+  EXPECT_NE(httpStatus(raw).find("200"), std::string::npos);
+  EXPECT_LT(waited, std::chrono::seconds(8));
+}
+
+TEST_F(PrometheusMetricsServerTest, SlowSendersDoNotQueueOtherRequests) {
+  // Eight clients that send a request a byte at a time, over and over. Each
+  // stays within the request deadline, so it is served in the end; meanwhile
+  // it must not hold up anyone else.
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> slow;
+  for (int i = 0; i < 8; ++i) {
+    slow.emplace_back([&] {
+      const std::string request = "GET /metrics HTTP/1.0\r\n\r\n";
+      while (!stop) {
+        int fd = connectTo(port_);
+        if (fd < 0) break;
+        for (size_t k = 0; k < request.size() && !stop; ++k) {
+          if (::send(fd, &request[k], 1, MSG_NOSIGNAL) <= 0) break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        ::close(fd);
+      }
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  std::chrono::steady_clock::duration slowest{};
+  for (int i = 0; i < 20; ++i) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto raw = httpPieces(port_, {"GET /metrics HTTP/1.0\r\n\r\n"});
+    slowest = std::max(slowest, std::chrono::steady_clock::now() - t0);
+    EXPECT_NE(httpStatus(raw).find("200"), std::string::npos);
+  }
+  stop = true;
+  for (auto& t : slow) t.join();
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(slowest).count(), 500);
+}
+
+TEST_F(PrometheusMetricsServerTest, ConnectionsBeyondTheCapAreClosedAtOnce) {
+  // Every slot taken by a connection that sends nothing: one more is closed
+  // unanswered right away instead of waiting behind them, and the server
+  // answers again as soon as they go.
+  std::vector<int> idle;
+  const auto burst_start = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < MetricsServer::kMaxConnections; ++i) {
+    int fd = connectTo(port_);
+    ASSERT_GE(fd, 0);
+    idle.push_back(fd);
+  }
+  // A full listen queue drops SYNs, which TCP resends a second later.
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - burst_start)
+                .count(),
+            1000);
+  // Each idle connection holds its slot for the 3 s request deadline. Until
+  // the server has accepted all of them a probe still gets a slot (and then
+  // waits out the deadline), so probe with a short timeout until one is
+  // closed at once.
+  bool closed_at_once = false;
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  while (!closed_at_once && std::chrono::steady_clock::now() < give_up) {
+    int probe = connectTo(port_);
+    ASSERT_GE(probe, 0);
+    timeval tv{0, 200000};
+    ::setsockopt(probe, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char c;
+    closed_at_once = ::recv(probe, &c, 1, 0) == 0;  // EOF, not a timeout
+    ::close(probe);
+  }
+  EXPECT_TRUE(closed_at_once);
+  for (int fd : idle) ::close(fd);
+  // Their slots free as soon as the server sees them go.
+  std::string raw;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  while (std::chrono::steady_clock::now() < deadline) {
+    raw = httpPieces(port_, {"GET /metrics HTTP/1.0\r\n\r\n"});
+    if (httpStatus(raw).find("200") != std::string::npos) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_NE(httpStatus(raw).find("200"), std::string::npos);
+}
+
+TEST_F(PrometheusMetricsServerTest, ClientResetBeforeTheReplyIsHarmless) {
+  // Writing to a connection the client reset must not raise SIGPIPE, whose
+  // default action would end the process.
+  server_->setRouteHandler(echoRoute);
+  for (int i = 0; i < 20; ++i) {
+    int fd = connectTo(port_);
+    ASSERT_GE(fd, 0);
+    const std::string request = "GET /admin/v1/nodes HTTP/1.0\r\n\r\n";
+    ::send(fd, request.data(), request.size(), MSG_NOSIGNAL);
+    linger lg{1, 0};  // close with RST
+    ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    ::close(fd);
+  }
+  EXPECT_NE(httpStatus(scrapeRaw("/admin/v1/nodes")).find("200"), std::string::npos);
 }
 
 }  // namespace mori::metrics
