@@ -207,6 +207,11 @@ struct ResolvedEntry {
   // `size` stays the object's.  In-process only; not carried on the wire.
   uint64_t covered_offset = 0;
   uint64_t covered_size = 0;
+  // Nonzero covered_hole_size: object bytes [covered_hole_offset, +covered_hole_size)
+  // were not staged, and `pages` tile the window with the hole removed.  Map
+  // ranges with RebaseRangeOntoStagedWindow.
+  uint64_t covered_hole_offset = 0;
+  uint64_t covered_hole_size = 0;
 
   // Names this copy of the bytes: a medium gives every copy a fresh value, so
   // once these bytes are freed no later copy, of this key or another, carries

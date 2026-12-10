@@ -60,9 +60,13 @@ enum class TierType : int {
 inline constexpr uint32_t kMaxBackendsPerPeer = 16;
 
 // Object bytes [offset, offset + length) a reader will touch; length 0 = all.
+// hole_length != 0: bytes [hole_offset, +hole_length), strictly inside the
+// extent, that the reader does not touch.  A medium may skip them.
 struct ObjectExtent {
   uint64_t offset = 0;
   uint64_t length = 0;
+  uint64_t hole_offset = 0;
+  uint64_t hole_length = 0;
 };
 
 struct TierCapacity {

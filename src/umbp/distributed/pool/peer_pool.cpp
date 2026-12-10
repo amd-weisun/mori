@@ -877,23 +877,26 @@ std::vector<bool> PeerPool::PushToReader(const std::vector<std::string>& keys,
     if (!found.found || backend == nullptr || found.pages.empty() || found.page_size == 0 ||
         found.file_ref.IsFile() || ranges[i].empty())
       continue;
-    // A staged medium may publish only a window of the object.
+    // A staged medium may publish only a window of the object, less a hole.
     const uint64_t window_begin = found.covered_size == 0 ? 0 : found.covered_offset;
     const uint64_t window_bytes = found.covered_size == 0 ? found.size : found.covered_size;
+    const uint64_t hole_bytes = found.covered_size == 0 ? 0 : found.covered_hole_size;
+    const uint64_t hole_begin = found.covered_size == 0 ? 0 : found.covered_hole_offset;
     const size_t first_item = items.size();
     bool ok = true;
     for (const auto& range : ranges[i]) {
-      if (range.size == 0 || range.object_offset < window_begin ||
-          range.object_offset - window_begin > window_bytes ||
-          range.size > window_bytes - (range.object_offset - window_begin) ||
+      size_t staged_offset = range.object_offset;
+      if (range.size == 0 ||
+          !RebaseRangeOntoStagedWindow(window_begin, window_bytes, hole_begin, hole_bytes,
+                                       &staged_offset, range.size) ||
           range.remote_offset > range.remote.size ||
           range.size > range.remote.size - range.remote_offset) {
         ok = false;
         break;
       }
       ok = ForEachRangePageFragment(
-          found.pages, found.page_size, window_bytes, range.object_offset - window_begin,
-          range.size, [&](size_t page, uint64_t tier_offset, size_t fragment, size_t copied) {
+          found.pages, found.page_size, window_bytes - hole_bytes, staged_offset, range.size,
+          [&](size_t page, uint64_t tier_offset, size_t fragment, size_t copied) {
             TransferItem item;
             item.tag = i;
             item.src = LocalBytes(backend->BufferRef(found.pages[page].buffer_index));

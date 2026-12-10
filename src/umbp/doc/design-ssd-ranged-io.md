@@ -217,7 +217,8 @@ per-medium branching the refactor removed.
    ranges (one span, `[min offset, max end)`), reads that, stages it, and reports
    `covered_offset`. One span rather than the exact set because a staging page is
    one contiguous allocation; the ranges within it are the caller's problem
-   again, exactly as they are for DRAM.
+   again, exactly as they are for DRAM. (§4.6 relaxes this to two windows
+   packed into one span, for ranges with a wide gap between them.)
 4. `PoolClient::BatchGetRanges` Phase 1 passes the enclosing extent down;
    `BuildLocalRangeTransfers` honours `covered_offset`.
 
@@ -318,6 +319,55 @@ needs a test that asserts *content*, not success.
   attaches a reader only to a read that covers its bytes (D1c).
 - `UMBP_SSD_EXTENT_STAGING=0` restores whole-object staging. `extent_stage`
   counts extent reads; `device_read` bytes count the window.
+
+### 4.6 Two windows: skipping the gap
+
+§4.2 chose one enclosing span per key. SGLang's packed speculative layout
+breaks that choice for exactly one group: layer 0 sits at the front of the
+object and its draft layer at the back, and they are consumed together, so
+group 0's enclosing span is the whole object. Group 0 is the group a
+layer-wise restore cannot overlap with compute, and it was reading every byte
+of every object.
+
+- **Plan (client).** `ReadExtent` still returns the enclosing extent, and also
+  names the widest gap between the key's nonempty ranges as the extent's
+  `hole_offset` / `hole_length`. The caller's ranges keep their own order and
+  destinations; nothing is sorted or merged in place.
+- **Decide (medium).** `SsdBackend::SplitWindowFor` widens the extent to
+  `kExtentAlign` as before, shrinks the hole *inward* to the same alignment,
+  and keeps it only if it is still at least `UMBP_SSD_EXTENT_SPLIT_MIN_GAP`
+  bytes (default 256 KiB, rounded up to `kExtentAlign`;
+  `UMBP_SSD_EXTENT_SPLIT=0` disables). At most two windows. A medium that
+  ignores the hole reads a superset, which stays correct; DRAM and HBM ignore
+  extents altogether.
+- **Stage.** Both windows go into **one** span, back to back: the span is sized
+  to the bytes read, never to the gap, so a split never takes more staging
+  pages than the single window and the arena never reserves the gap.
+  `ResolvedEntry::covered_hole_offset` / `covered_hole_size` say what was
+  compacted out; `RebaseRangeOntoStagedWindow` maps each range onto the staged
+  bytes and refuses any range touching the hole. The enclosing window alone no
+  longer proves a range is staged, so both readers that address staged bytes
+  (`BatchGetRanges`, `PeerPool::PushToReader`) go through that one function
+  (`PushToReader` resolves without extents today, so it never gets a hole);
+  `InstrumentedBackend` only counts bytes, and leaves the hole out of them.
+- **Read.** `PrepareReadBatch` receives the key twice, one contiguous window
+  each, in the same batch (one io_uring submission per drive), the second
+  marked as continuing the first. Single flight therefore still compares
+  contiguous episodes: a reader of the gap finds nothing that covers it and
+  reads the drive, and a reader inside one window may follow that window. The
+  key's split outcome is OK only if both windows landed; a miss on either is a
+  miss. One span means one hold: a failed split releases its span exactly
+  once, and readers that joined its stage fail with it.
+- **Share.** The stage key includes the hole, so only identical requests (the
+  TP ranks of a replicated-KV model) share a split stage; a whole-object read
+  lease still serves any extent.
+- **Metrics.** `extent_split` counts split stages, `extent_hole_skipped` the
+  bytes they did not read; `extent_stage` bytes now count the bytes staged.
+  `single_flight_lead`, `_dup` and `_merged` count readers, so a split read
+  counts once, and is merged only if neither window touched the drive.
+  `device_read_ok` (and `device_read_error`) count each window, since a split
+  is two device reads. `UMBP_SSD_EXTENT_SPLIT_MIN_GAP=0` disables splitting,
+  like `UMBP_SSD_EXTENT_SPLIT=0`.
 
 ## 5. D2 — ranged resolve on the peer wire
 
