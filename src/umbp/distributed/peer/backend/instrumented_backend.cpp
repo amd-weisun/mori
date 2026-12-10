@@ -220,7 +220,11 @@ std::vector<ResolvedEntry> InstrumentedBackend::BatchResolve(
         const ObjectExtent* e =
             extents != nullptr && i < extents->size() ? &(*extents)[i] : nullptr;
         if (e != nullptr && e->length != 0) {
-          bytes += e->offset < r.size ? std::min(e->length, r.size - e->offset) : 0;
+          const uint64_t touched = e->offset < r.size ? std::min(e->length, r.size - e->offset) : 0;
+          // The reader does not touch the part of its hole inside that span.
+          const uint64_t hole_lo = std::max(e->hole_offset, e->offset);
+          const uint64_t hole_hi = std::min(e->hole_offset + e->hole_length, e->offset + touched);
+          bytes += touched - (e->hole_length != 0 && hole_hi > hole_lo ? hole_hi - hole_lo : 0);
         } else {
           bytes += r.covered_size != 0 ? r.covered_size : r.size;
         }
