@@ -22,9 +22,11 @@
 #include "umbp/distributed/peer/backend/ssd_backend.h"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <msgpack.hpp>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #include "mori/utils/mori_log.hpp"
@@ -34,6 +36,28 @@
 namespace mori::umbp {
 
 namespace {
+
+// Appends `window` to a stage key: "\0<offset>:<length>", then "-<hole offset>:<hole length>"
+// for a split.  Two reads share a stage only when their keys match, hole included.
+constexpr size_t kMaxWindowTag = 96;
+static_assert(kMaxWindowTag >= 1 + 4 * 20 + 3, "\\0 + four 20-digit uint64s + ':' '-' ':'");
+void AppendWindowTag(std::string* key, const ObjectExtent& window) {
+  char buf[kMaxWindowTag];
+  char* p = buf;
+  char* const end = buf + sizeof(buf);
+  *p++ = '\0';
+  p = std::to_chars(p, end, window.offset).ptr;
+  *p++ = ':';
+  p = std::to_chars(p, end, window.length).ptr;
+  if (window.hole_length != 0) {
+    *p++ = '-';
+    p = std::to_chars(p, end, window.hole_offset).ptr;
+    *p++ = ':';
+    p = std::to_chars(p, end, window.hole_length).ptr;
+  }
+  key->append(buf, static_cast<size_t>(p - buf));
+}
+
 constexpr uint32_t kStagingBufferIndex = 0;
 
 // The staging lease that is still the copy stamped `generation`, or end().  A
@@ -701,7 +725,10 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
     std::shared_ptr<SharedStage> stage;  // local readers only
   };
   std::vector<Read> reads;
-  std::unordered_map<std::string, size_t> scheduled;                    // stage key -> its read
+  // Stage key -> its read, for Phase 1 only.  Views into reads[].stage_key:
+  // `reads` is reserved for every key below, so it never reallocates and the
+  // strings stay put.  Cleared before the staging budget can shrink `reads`.
+  std::unordered_map<std::string_view, size_t> scheduled;
   std::vector<std::pair<size_t, std::shared_ptr<SharedStage>>> joined;  // input index -> stage
   reads.reserve(keys.size());
   // Before mutex_: one PeerSsdManager lock, not one per key under ours.  A key
@@ -716,7 +743,8 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
   {
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
-      auto it = read_leases_.find(keys[i]);
+      // Local readers never hold leases, so the map is usually empty: skip hashing the key.
+      auto it = read_leases_.empty() ? read_leases_.end() : read_leases_.find(keys[i]);
       if (it != read_leases_.end()) {  // a whole-object lease serves any extent too
         if (!local) {
           it->second.expires_at = now + cfg_.read_lease_ttl;
@@ -762,13 +790,11 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
         if (want.length != 0 && (want.length < size || want.hole_length != 0)) window = want;
       }
       // Duplicates share a read only when they want the same bytes, hole included.
-      std::string schedule_key = keys[i];
+      std::string schedule_key;
+      schedule_key.reserve(keys[i].size() + (window.length != 0 ? kMaxWindowTag : 0));
+      schedule_key = keys[i];
       if (window.length != 0) {
-        schedule_key += '\0' + std::to_string(window.offset) + ':' + std::to_string(window.length);
-        if (window.hole_length != 0) {
-          schedule_key +=
-              '-' + std::to_string(window.hole_offset) + ':' + std::to_string(window.hole_length);
-        }
+        AppendWindowTag(&schedule_key, window);
       }
       auto duplicate = scheduled.find(schedule_key);
       if (duplicate != scheduled.end()) {
@@ -800,9 +826,10 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
                         read_size);
         continue;
       }
-      scheduled.emplace(schedule_key, reads.size());
       reads.push_back(Read{{i}, std::move(schedule_key), window, page_count});
+      scheduled.emplace(reads.back().stage_key, reads.size() - 1);
     }
+    scheduled.clear();
 
     // Marks every key of `from` onward with `outcome`.
     auto fail_from = [&](size_t from, ResolveOutcome outcome) {
@@ -927,6 +954,9 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
     auto it = shared_stages_.find(read.stage_key);
     if (it != shared_stages_.end() && it->second == read.stage) shared_stages_.erase(it);
   };
+  // Counted locally and added once: a small-object batch stages thousands of
+  // extents, and per-extent atomics bounce one cache line between readers.
+  uint64_t extent_stages = 0, extent_stage_bytes = 0, extent_splits = 0, extent_hole_bytes = 0;
   for (size_t j = 0; j < reads.size(); ++j) {
     const Read& read = reads[j];
     if (outcomes[j].status != SsdReadStatus::kOk) {
@@ -945,12 +975,11 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
       for (size_t index : read.results) {
         publish_span(results[index], read.span, outcomes[j].size, hold, read.window);
       }
-      extent_stages_total_.fetch_add(1, std::memory_order_relaxed);
-      extent_stage_bytes_.fetch_add(read.window.length - read.window.hole_length,
-                                    std::memory_order_relaxed);
+      ++extent_stages;
+      extent_stage_bytes += read.window.length - read.window.hole_length;
       if (read.window.hole_length != 0) {
-        extent_splits_total_.fetch_add(1, std::memory_order_relaxed);
-        extent_hole_bytes_.fetch_add(read.window.hole_length, std::memory_order_relaxed);
+        ++extent_splits;
+        extent_hole_bytes += read.window.hole_length;
       }
       finish_stage(read, ResolveOutcome::kFound, read.span, outcomes[j].size, hold);
       continue;
@@ -971,6 +1000,14 @@ std::vector<ResolvedEntry> SsdBackend::BatchResolve(const std::vector<std::strin
     if (!local) it->second.remote_readers += static_cast<uint32_t>(read.results.size());
     for (size_t index : read.results) publish(results[index], it->second);
     finish_stage(read, ResolveOutcome::kFound, it->second.span, it->second.size, it->second.hold);
+  }
+  if (extent_stages != 0) {
+    extent_stages_total_.fetch_add(extent_stages, std::memory_order_relaxed);
+    extent_stage_bytes_.fetch_add(extent_stage_bytes, std::memory_order_relaxed);
+    if (extent_splits != 0) {
+      extent_splits_total_.fetch_add(extent_splits, std::memory_order_relaxed);
+      extent_hole_bytes_.fetch_add(extent_hole_bytes, std::memory_order_relaxed);
+    }
   }
 
   // Phase 4: wait for the stages joined in Phase 1.  Only after this call's own

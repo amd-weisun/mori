@@ -48,6 +48,10 @@ class Index {
     auto it = key_meta_.find(key);
     return (it == key_meta_.end()) ? nullptr : &it->second;
   }
+  KeyMeta* FindKey(const std::string& key) {
+    auto it = key_meta_.find(key);
+    return (it == key_meta_.end()) ? nullptr : &it->second;
+  }
 
   Meta* FindSegment(uint64_t segment_id) {
     auto it = segments_.find(segment_id);
@@ -75,6 +79,9 @@ class Index {
   // Moves `key` to the front of the recency list and stamps it and its segment
   // with a fresh access tick.  Every read and write of a key goes through here.
   void TouchLRU(const std::string& key);
+  // Same, with the key's metadata already found: `meta` must be FindKey(key)
+  // (null if absent), so the key is not hashed again for it.
+  void TouchLRU(const std::string& key, KeyMeta* meta);
   void RemoveLRU(const std::string& key);
 
   // Reserves aligned space for one record.  `crc_valid` false records that the

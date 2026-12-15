@@ -254,6 +254,7 @@ class PeerSsdManager {
   // Splice |key| to the MRU (front) of the recency list.  Caller holds mutex_
   // and must have already inserted the key into owned_.
   void TouchLocked(const std::string& key);
+  void TouchLocked(std::unordered_map<std::string, OwnedEntry>::iterator it);
 
   // A write of `key` landed: own it (ADD event), or just touch it if a
   // concurrent writer already did.  Caller holds mutex_.
