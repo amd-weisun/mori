@@ -62,9 +62,11 @@ class PeerSsdManager {
   explicit PeerSsdManager(const PeerSsdConfig& cfg);
 
   // Inject storage and follower copies while retaining the ownership/read protocol.
+  // `follower_wait` caps how long a follower waits for its leader.
   using FanoutCopy = std::function<bool(void*, const void*, size_t)>;
-  explicit PeerSsdManager(std::unique_ptr<TierBackend> backend, bool single_flight = true,
-                          FanoutCopy fanout_copy = {});
+  explicit PeerSsdManager(
+      std::unique_ptr<TierBackend> backend, bool single_flight = true, FanoutCopy fanout_copy = {},
+      std::chrono::milliseconds follower_wait = std::chrono::seconds(kFollowerWaitSeconds));
 
   ~PeerSsdManager();
 
@@ -271,9 +273,11 @@ class PeerSsdManager {
   // the episode when it seals, so a follower cannot read its own outcome out of
   // that list afterwards — it keeps its own handle instead.
   //
-  // Buffer lifetime: both leader and followers are blocked inside
-  // PrepareRead/PrepareReadBatch for the whole copy, so neither side's staging
-  // slot can be recycled underneath the memcpy.
+  // Buffer lifetime: the leader copies into `dst` only while the follower is
+  // still inside PrepareRead/PrepareReadBatch.  A follower that times out leaves
+  // the episode first, or, if the leader has already taken the follower list,
+  // waits for its copy to finish (AwaitLeaderLocked), so a caller that gets
+  // kError can reuse its buffer at once.
   struct FollowerTarget {
     void* dst = nullptr;
     // Object bytes [offset, offset + length) the leader copies out of its buffer.
@@ -326,6 +330,13 @@ class PeerSsdManager {
     }
   };
 
+  // A follower's wait for its leader, under `lock` (on mutex_).  True once the
+  // leader is done; false after follower_wait_, having left the episode so the
+  // leader never copies into `target` once the caller has its error.  If the
+  // leader has already taken the follower list, it waits for `done` instead.
+  bool AwaitLeaderLocked(std::unique_lock<std::mutex>& lock, ReadEpisode& episode,
+                         const std::shared_ptr<FollowerTarget>& target);
+
   // Read priority + eviction coordination (all guarded by mutex_):
   //   inflight_reads_: key -> InflightRead (entry exists only while refs > 0).
   //     Eviction skips keys with a live read.
@@ -344,6 +355,7 @@ class PeerSsdManager {
   // leader must surface as a read error rather than hanging the RPC; the caller
   // treats it as a miss and refetches from source.
   static constexpr int kFollowerWaitSeconds = 30;
+  std::chrono::milliseconds follower_wait_{std::chrono::seconds(kFollowerWaitSeconds)};
 
   // Prometheus-only observability counters: relaxed atomics bumped at discrete
   // events, read once per metrics tick.  NOT correctness state
