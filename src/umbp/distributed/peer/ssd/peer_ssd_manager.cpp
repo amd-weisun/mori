@@ -86,10 +86,27 @@ PeerSsdManager::PeerSsdManager(const PeerSsdConfig& cfg) {
 }
 
 PeerSsdManager::PeerSsdManager(std::unique_ptr<TierBackend> backend, bool single_flight,
-                               FanoutCopy fanout_copy)
+                               FanoutCopy fanout_copy, std::chrono::milliseconds follower_wait)
     : backend_(std::move(backend)),
       fanout_copy_(std::move(fanout_copy)),
-      single_flight_(single_flight) {}
+      single_flight_(single_flight),
+      follower_wait_(follower_wait) {}
+
+bool PeerSsdManager::AwaitLeaderLocked(std::unique_lock<std::mutex>& lock, ReadEpisode& episode,
+                                       const std::shared_ptr<FollowerTarget>& target) {
+  if (episode.cv.wait_for(lock, follower_wait_, [&episode] { return episode.done; })) return true;
+  if (episode.sealed) {
+    // The leader already took the follower list and may be copying into our
+    // buffer right now: its copy is short, so wait for it to finish.
+    episode.cv.wait(lock, [&episode] { return episode.done; });
+    return true;
+  }
+  // Leave the episode, so the leader never copies into a buffer whose caller
+  // has already been told kError and may reuse it.
+  auto& followers = episode.followers;
+  followers.erase(std::remove(followers.begin(), followers.end(), target), followers.end());
+  return false;
+}
 
 bool PeerSsdManager::CopyFollower(void* dst, const void* src, size_t size) noexcept {
   try {
@@ -501,12 +518,11 @@ SsdReadOutcome PeerSsdManager::PrepareRead(const std::string& key, void* staging
   bool read_ok = false;
   if (following) {
     std::unique_lock<std::mutex> lock(mutex_);
-    const bool signalled = episode->cv.wait_for(lock, std::chrono::seconds(kFollowerWaitSeconds),
-                                                [&episode] { return episode->done; });
+    const bool signalled = AwaitLeaderLocked(lock, *episode, my_target);
     if (!signalled) {
       MORI_UMBP_WARN(
-          "[PeerSsdManager] single-flight follower timed out after {}s waiting on leader key={}",
-          kFollowerWaitSeconds, key);
+          "[PeerSsdManager] single-flight follower timed out after {}ms waiting on leader key={}",
+          follower_wait_.count(), key);
     }
     read_ok = signalled && my_target->ok;
   } else {
@@ -755,19 +771,19 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
   fanout_ms = ssdperf::MsSince(t_fanout);
 
   // Pass 2c — collect the keys we followed.  Our staging buffer is still alive
-  // (we never returned), so a leader's memcpy landed in a valid destination.
+  // (we never returned), so a leader's memcpy landed in a valid destination; a
+  // follower that times out leaves its episode first (AwaitLeaderLocked).
   const auto t_wait = ssdperf::Now();
   std::vector<bool> wait_ok(waits.size(), false);
   for (size_t w = 0; w < waits.size(); ++w) {
     const size_t i = waits[w];
     const auto& ep = episodes[i];
     std::unique_lock<std::mutex> lock(mutex_);
-    const bool signalled = ep->cv.wait_for(lock, std::chrono::seconds(kFollowerWaitSeconds),
-                                           [&ep] { return ep->done; });
+    const bool signalled = AwaitLeaderLocked(lock, *ep, my_targets[i]);
     if (!signalled) {
       MORI_UMBP_WARN(
-          "[PeerSsdManager] single-flight follower timed out after {}s waiting on leader key={}",
-          kFollowerWaitSeconds, keys[i]);
+          "[PeerSsdManager] single-flight follower timed out after {}ms waiting on leader key={}",
+          follower_wait_.count(), keys[i]);
     }
     wait_ok[w] = signalled && my_targets[i]->ok;
   }

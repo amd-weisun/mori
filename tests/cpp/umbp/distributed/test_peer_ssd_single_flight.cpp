@@ -30,7 +30,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
@@ -182,10 +184,12 @@ struct Harness {
   std::unique_ptr<PeerSsdManager> mgr;
 };
 
-Harness MakeHarness(bool single_flight = true) {
+Harness MakeHarness(bool single_flight = true, PeerSsdManager::FanoutCopy fanout_copy = {},
+                    std::chrono::milliseconds follower_wait = std::chrono::seconds(30)) {
   auto be = std::make_unique<GatedBackend>(1'000'000);
   GatedBackend* raw = be.get();
-  return Harness{raw, std::make_unique<PeerSsdManager>(std::move(be), single_flight)};
+  return Harness{raw, std::make_unique<PeerSsdManager>(std::move(be), single_flight,
+                                                       std::move(fanout_copy), follower_wait)};
 }
 
 bool Put(PeerSsdManager& mgr, const std::string& key, const std::string& value) {
@@ -278,6 +282,98 @@ TEST(PeerSsdSingleFlight, LeaderFailureReleasesFollowersWithError) {
   for (int i = 0; i < kFanout; ++i) {
     EXPECT_EQ(outs[i].status, SsdReadStatus::kError) << "reader " << i;
   }
+}
+
+// A follower that times out has returned kError, and its caller may reuse the
+// buffer at once: a leader that lands later must not copy into it.  `follow`
+// runs the follower (PrepareRead or PrepareReadBatch) and returns its outcome.
+void ExpectLateLeaderSkipsTimedOutFollower(
+    const std::function<SsdReadOutcome(PeerSsdManager&, std::vector<char>*)>& follow) {
+  auto h = MakeHarness(/*single_flight=*/true, {}, std::chrono::milliseconds(100));
+  const std::string payload = "kv-page-payload";
+  ASSERT_TRUE(Put(*h.mgr, "K", payload));
+
+  h.backend->BlockReads();
+  std::vector<char> lead_buf(payload.size(), '\0');
+  SsdReadOutcome lead_out{};
+  std::thread leader([&] { lead_out = h.mgr->PrepareRead("K", lead_buf.data(), lead_buf.size()); });
+  h.backend->WaitReadsStarted(1);
+
+  std::vector<char> follower_buf(payload.size(), '\0');
+  SsdReadOutcome follow_out{};
+  std::thread follower([&] { follow_out = follow(*h.mgr, &follower_buf); });
+  WaitForDups(*h.mgr, 1);
+  follower.join();  // gives up after the 100 ms follower wait
+  EXPECT_EQ(follow_out.status, SsdReadStatus::kError);
+
+  std::fill(follower_buf.begin(), follower_buf.end(), 'Z');  // the caller reuses it
+  h.backend->UnblockReads();
+  leader.join();
+  EXPECT_EQ(lead_out.status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(lead_buf.data(), lead_buf.size()), payload);
+  EXPECT_EQ(std::string(follower_buf.data(), follower_buf.size()), std::string(payload.size(), 'Z'))
+      << "the leader copied into a buffer whose follower had already returned kError";
+}
+
+TEST(PeerSsdSingleFlight, LateLeaderSkipsATimedOutFollower) {
+  ExpectLateLeaderSkipsTimedOutFollower([](PeerSsdManager& mgr, std::vector<char>* buf) {
+    return mgr.PrepareRead("K", buf->data(), buf->size());
+  });
+}
+
+TEST(PeerSsdSingleFlight, LateLeaderSkipsATimedOutBatchFollower) {
+  ExpectLateLeaderSkipsTimedOutFollower([](PeerSsdManager& mgr, std::vector<char>* buf) {
+    return mgr.PrepareReadBatch({"K"}, {buf->data()}, {buf->size()})[0];
+  });
+}
+
+// A follower whose wait runs out while the leader is already copying to it
+// keeps waiting for that copy and gets its bytes: it cannot leave mid-copy.
+TEST(PeerSsdSingleFlight, FollowerWaitingPastTheTimeoutDuringTheCopyGetsItsBytes) {
+  std::mutex copy_mu;
+  std::condition_variable copy_cv;
+  bool copy_blocked = true, copy_started = false;
+  auto gated_copy = [&](void* dst, const void* src, size_t size) {
+    std::unique_lock<std::mutex> lk(copy_mu);
+    copy_started = true;
+    copy_cv.notify_all();
+    copy_cv.wait(lk, [&] { return !copy_blocked; });
+    std::memcpy(dst, src, size);
+    return true;
+  };
+  auto h = MakeHarness(/*single_flight=*/true, gated_copy, std::chrono::milliseconds(500));
+  const std::string payload = "kv-page-payload";
+  ASSERT_TRUE(Put(*h.mgr, "K", payload));
+
+  h.backend->BlockReads();
+  std::vector<char> lead_buf(payload.size(), '\0'), follower_buf(payload.size(), '\0');
+  SsdReadOutcome lead_out{}, follow_out{};
+  std::atomic<bool> follower_returned{false};
+  std::thread leader([&] { lead_out = h.mgr->PrepareRead("K", lead_buf.data(), lead_buf.size()); });
+  h.backend->WaitReadsStarted(1);
+  std::thread follower([&] {
+    follow_out = h.mgr->PrepareRead("K", follower_buf.data(), follower_buf.size());
+    follower_returned = true;
+  });
+  WaitForDups(*h.mgr, 1);
+  h.backend->UnblockReads();  // the leader reads, seals and starts copying
+  {
+    std::unique_lock<std::mutex> lk(copy_mu);
+    ASSERT_TRUE(copy_cv.wait_for(lk, std::chrono::seconds(5), [&] { return copy_started; }))
+        << "the leader never copied to the follower";
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1000));  // well past the wait
+  EXPECT_FALSE(follower_returned) << "the follower left while the leader was copying to it";
+  {
+    std::lock_guard<std::mutex> lk(copy_mu);
+    copy_blocked = false;
+  }
+  copy_cv.notify_all();
+  leader.join();
+  follower.join();
+  EXPECT_EQ(lead_out.status, SsdReadStatus::kOk);
+  EXPECT_EQ(follow_out.status, SsdReadStatus::kOk);
+  EXPECT_EQ(std::string(follower_buf.data(), follower_buf.size()), payload);
 }
 
 // Distinct keys share no episode, so nothing merges — this is the MHA case,
