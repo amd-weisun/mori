@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>CCO device API → FlyDSL and Triton integration &mdash; MORI development (c03ab4e8) documentation</title>
+  <title>CCO device API → FlyDSL and Triton integration &mdash; MORI development (30d76fae) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=62703c6c"></script>
+      <script src="_static/documentation_options.js?v=9d7eafc2"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -64,6 +64,8 @@
 <li class="toctree-l1"><a class="reference internal" href="fused-gemm-ag.html">GEMM + all-gather</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-mega-moe.html">Dispatch + MoE + combine</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-hooks.html">Attaching your own GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
@@ -99,13 +101,17 @@
 <li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 cross-tray sharing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/multipart-fabric-dram.html">Multipart FABRIC DRAM pools</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/l1-writeback-reservations.html">L1 writeback reservations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules.html">Pool rules: per-pool management policy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules-tuning.html">Tuning pool rules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-simulation.html">Simulation</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-calibration.html">Calibration</a></li>
-<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 sharing across trays</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Tools</span></p>
 <ul>
@@ -121,7 +127,6 @@
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
 </ul>
 
         </div>
@@ -178,40 +183,43 @@ device implementation (<code class="docutils literal notranslate"><span class="p
 <tr class="row-even"><td><p>What device ops exist / the C++ wrapper</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">src/cco/device/cco_device_wrapper.cpp</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>The shared ABI metadata</p></td>
+<tr class="row-odd"><td><p>The fused ops’ protocol, the fusion hooks (keyword-only bindings, ABI version, candidate builds)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">src/cco/device/cco_fusion_hooks.hpp</span></code>, <code class="docutils literal notranslate"><span class="pre">python/mori/cco/device/fusion_abi.py</span></code>, <code class="docutils literal notranslate"><span class="pre">docs/fused-hooks.md</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p>The shared ABI metadata</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">python/mori/cco/device/ops.py</span></code> (<code class="docutils literal notranslate"><span class="pre">CCO_DEVICE_FUNCTIONS</span></code>)</p></td>
 </tr>
-<tr class="row-even"><td><p>FlyDSL FFI objects</p></td>
+<tr class="row-odd"><td><p>FlyDSL FFI objects</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">python/mori/cco/device/flydsl/_bindings.py</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>Triton extern wrappers</p></td>
+<tr class="row-even"><td><p>Triton extern wrappers</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">python/mori/ir/triton/cco/ops.py</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p>OO API (<code class="docutils literal notranslate"><span class="pre">DevComm/Window/Gda</span></code>)</p></td>
+<tr class="row-odd"><td><p>OO API (<code class="docutils literal notranslate"><span class="pre">DevComm/Window/Gda</span></code>)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">python/mori/cco/device/flydsl/handles.py</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>Enums (<code class="docutils literal notranslate"><span class="pre">CoopScope/SignalOp/ThreadMode/Team/GdaDoorbell/GdaFlags</span></code>)</p></td>
+<tr class="row-even"><td><p>Enums (<code class="docutils literal notranslate"><span class="pre">CoopScope/SignalOp/ThreadMode/Team/GdaDoorbell/GdaFlags</span></code>)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">python/mori/cco/device/ops.py</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">_ffi</span></code> factory + <code class="docutils literal notranslate"><span class="pre">cco_struct</span></code> (handle keeps methods across <code class="docutils literal notranslate"><span class="pre">if</span></code>/<code class="docutils literal notranslate"><span class="pre">for</span></code>)</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">_ffi</span></code> factory + <code class="docutils literal notranslate"><span class="pre">cco_struct</span></code> (handle keeps methods across <code class="docutils literal notranslate"><span class="pre">if</span></code>/<code class="docutils literal notranslate"><span class="pre">for</span></code>)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">flydsl/_internal.py</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>Buffer load/store with a cache policy that holds on every FlyDSL version</p></td>
+<tr class="row-even"><td><p>Buffer load/store with a cache policy that holds on every FlyDSL version</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">flydsl/buffer.py</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p>u32 signal-slot accessors (peer flags, rank-private epochs)</p></td>
+<tr class="row-odd"><td><p>u32 signal-slot accessors (peer flags, rank-private epochs)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">flydsl/signals.py</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p>How the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> and its NIC parameters are located</p></td>
+<tr class="row-even"><td><p>How the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> and its NIC parameters are located</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">python/mori/cco/device/bitcode.py</span></code> (<code class="docutils literal notranslate"><span class="pre">find_cco_link_libs</span></code>)</p></td>
 </tr>
-<tr class="row-even"><td><p>How the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> is built (one per arch)</p></td>
+<tr class="row-odd"><td><p>How the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> is built (one per arch)</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bitcode.py::build_cco_bitcode</span></code>, on first use or ahead of time</p></td>
 </tr>
-<tr class="row-odd"><td><p>How to build the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> ahead of time</p></td>
+<tr class="row-even"><td><p>How to build the <code class="docutils literal notranslate"><span class="pre">.bc</span></code> ahead of time</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span> <span class="pre">mori.cco.device.aot</span> <span class="pre">--arch</span> <span class="pre">...</span></code> (from a checkout: <code class="docutils literal notranslate"><span class="pre">tools/build_cco_bitcode.sh</span></code>)</p></td>
 </tr>
-<tr class="row-even"><td><p>Runnable examples</p></td>
+<tr class="row-odd"><td><p>Runnable examples</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">examples/cco/python/03..06_flydsl_*</span></code></p></td>
 </tr>
 </tbody>
@@ -307,7 +315,9 @@ arguments as compile-time keywords (<code class="docutils literal notranslate"><
 <code class="docutils literal notranslate"><span class="pre">aggregate</span></code> + <code class="docutils literal notranslate"><span class="pre">commit</span></code>, <code class="docutils literal notranslate"><span class="pre">signal_per_copy</span></code>, <code class="docutils literal notranslate"><span class="pre">same_queue</span></code>). A signal bumps
 <code class="docutils literal notranslate"><span class="pre">signal_slot(&lt;sender</span> <span class="pre">lsa</span> <span class="pre">rank&gt;,</span> <span class="pre">qid)</span></code> – ours for <code class="docutils literal notranslate"><span class="pre">local_signal</span></code>, the peer’s
 for <code class="docutils literal notranslate"><span class="pre">remote_signal</span></code> – which <code class="docutils literal notranslate"><span class="pre">wait_signal</span></code> polls; <code class="docutils literal notranslate"><span class="pre">quiet</span> <span class="pre">/</span> <span class="pre">quiet_queue</span></code> drain
-regardless. See example 07.</p></li>
+regardless. <code class="docutils literal notranslate"><span class="pre">kick_queue</span></code> rings a queue’s last doorbell again, in case it was
+lost, for a caller that waits on a peer’s signal rather than draining its own
+queue. See example 07.</p></li>
 </ul>
 </section>
 <section id="build-run">
@@ -363,8 +373,10 @@ GDA ops that take a peer). The wrapper is inlined, so a
 compile-time constant <code class="docutils literal notranslate"><span class="pre">flags</span></code> folds to one instantiation; the Python
 handles always pass one. Prefer this for an axis with many combinations.
 SDMA wrappers go inside <code class="docutils literal notranslate"><span class="pre">#if</span> <span class="pre">BUILD_CCO_SDMA</span></code>; the bitcode is always built
-with it on. JIT re-compiles automatically — the cache key includes the
-wrapper source and the cco headers.</p></li>
+with it on. JIT re-compiles automatically — the cache key includes
+<code class="docutils literal notranslate"><span class="pre">src/cco/device/</span></code> and the cco headers. A fusion hook goes in
+<code class="docutils literal notranslate"><span class="pre">cco_fusion_hooks.hpp</span></code> instead, and is registered with its parameter names
+(docs/fused-hooks.md, “Calling a hook”).</p></li>
 </ul>
 </li>
 <li><p>Add the scalar signature once to <code class="docutils literal notranslate"><span class="pre">CCO_DEVICE_FUNCTIONS</span></code> in <code class="docutils literal notranslate"><span class="pre">ops.py</span></code>. Give an
@@ -435,7 +447,7 @@ co_names → cache-key self-recursion).</p></li>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-15.
+      <span class="lastupdated">Last updated on 2026-12-23.
       </span></p>
   </div>
 

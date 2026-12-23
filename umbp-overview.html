@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI-UMBP Overview &mdash; MORI development (c03ab4e8) documentation</title>
+  <title>MORI-UMBP Overview &mdash; MORI development (30d76fae) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=62703c6c"></script>
+      <script src="_static/documentation_options.js?v=9d7eafc2"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -64,6 +64,8 @@
 <li class="toctree-l1"><a class="reference internal" href="fused-gemm-ag.html">GEMM + all-gather</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-mega-moe.html">Dispatch + MoE + combine</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-hooks.html">Attaching your own GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
@@ -97,13 +99,17 @@
 <li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 cross-tray sharing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/multipart-fabric-dram.html">Multipart FABRIC DRAM pools</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/l1-writeback-reservations.html">L1 writeback reservations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules.html">Pool rules: per-pool management policy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules-tuning.html">Tuning pool rules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-simulation.html">Simulation</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-calibration.html">Calibration</a></li>
-<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 sharing across trays</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Tools</span></p>
 <ul>
@@ -119,7 +125,6 @@
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
 </ul>
 
         </div>
@@ -213,6 +218,8 @@ for the standalone server). The policy format is described on the
 <a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html"><span class="std std-doc">tier-management benchmark</span></a> page.</p></li>
 <li><p>SSD tiers, including multi-drive ones: <a class="reference internal" href="umbp-pure-ssd-mode.html"><span class="std std-doc">Pure-SSD mode</span></a>.</p></li>
 <li><p>DRAM on multi-socket hosts: <a class="reference internal" href="umbp-numa-tier-placement.html"><span class="std std-doc">NUMA placement</span></a>.</p></li>
+<li><p>Managing groups of keys differently (what to store, what to evict first, what
+to demote): <a class="reference internal" href="umbp-pool-rules.html"><span class="std std-doc">Pool rules</span></a>.</p></li>
 </ul>
 </section>
 <section id="building">
@@ -251,8 +258,6 @@ prefill-decode serving with UMBP across nodes.</p></li>
 <li><p><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html"><span class="std std-doc">Tier-management benchmark</span></a>:
 <code class="docutils literal notranslate"><span class="pre">umbp_tier_bench</span></code> on synthetic or recorded workloads.</p></li>
 <li><p><a class="reference internal" href="umbp-simulation.html"><span class="std std-doc">Simulation</span></a> and <a class="reference internal" href="umbp-calibration.html"><span class="std std-doc">Calibration</span></a>.</p></li>
-<li><p><a class="reference internal" href="MORI-UMBP-SINGLE-NODE-GUIDE.html"><span class="std std-doc">Single-node smoke test</span></a>: the developer
-runbook for an end-to-end SGLang check on one node.</p></li>
 </ul>
 </section>
 </section>
@@ -269,7 +274,7 @@ runbook for an end-to-end SGLang check on one node.</p></li>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-15.
+      <span class="lastupdated">Last updated on 2026-12-23.
       </span></p>
   </div>
 

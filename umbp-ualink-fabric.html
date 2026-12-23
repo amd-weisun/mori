@@ -6,20 +6,20 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP over a UALink fabric &mdash; MORI development (c03ab4e8) documentation</title>
+  <title>UMBP over a UALink fabric &mdash; MORI development (30d76fae) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=62703c6c"></script>
+      <script src="_static/documentation_options.js?v=9d7eafc2"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
     <link rel="index" title="Index" href="genindex.html" />
     <link rel="search" title="Search" href="search.html" />
-    <link rel="next" title="UMBP → SGLang KV Indexer" href="umbp-kv-indexer-export.html" />
+    <link rel="next" title="Native L1 sharing across trays" href="umbp/native-l1-cross-tray.html" />
     <link rel="prev" title="NUMA placement for a DRAM tier" href="umbp-numa-tier-placement.html" /> 
 </head>
 
@@ -64,6 +64,8 @@
 <li class="toctree-l1"><a class="reference internal" href="fused-gemm-ag.html">GEMM + all-gather</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-ag-gemm.html">All-gather + GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-mega-moe.html">Dispatch + MoE + combine</a></li>
+<li class="toctree-l1"><a class="reference internal" href="fused-hooks.html">Attaching your own GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
@@ -96,13 +98,17 @@
 <li class="toctree-l2"><a class="reference internal" href="#validation">Validation</a></li>
 </ul>
 </li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 cross-tray sharing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/multipart-fabric-dram.html">Multipart FABRIC DRAM pools</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/l1-writeback-reservations.html">L1 writeback reservations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules.html">Pool rules: per-pool management policy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-pool-rules-tuning.html">Tuning pool rules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-simulation.html">Simulation</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-calibration.html">Calibration</a></li>
-<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 sharing across trays</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Tools</span></p>
 <ul>
@@ -118,7 +124,6 @@
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
 </ul>
 
         </div>
@@ -145,8 +150,7 @@
           <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
            <div itemprop="articleBody">
              
-  <!-- Rendered from src/umbp/doc/ualink-fabric.md. Edit that file, not this one. -->
-<section id="umbp-over-a-ualink-fabric">
+  <section id="umbp-over-a-ualink-fabric">
 <h1>UMBP over a UALink fabric<a class="headerlink" href="#umbp-over-a-ualink-fabric" title="Link to this heading"></a></h1>
 <p>On a UALink scale-up fabric a GPU can read and write HBM on another tray
 directly. UMBP uses that link for every DRAM/HBM pair it can reach in one
@@ -218,6 +222,10 @@ allocator (<code class="docutils literal notranslate"><span class="pre">fabric_a
 <td><p>GPU ordinal, default <code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
 <td><p>The GPU whose copy kernel serves host memory.</p></td>
 </tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_HOST_DEVICES</span></code></p></td>
+<td><p>GPU ordinals such as <code class="docutils literal notranslate"><span class="pre">0,1,2,3</span></code>, default empty</p></td>
+<td><p>Several GPUs that serve host memory: a copy runs on the one the other end’s device ordinal maps to. Empty uses <code class="docutils literal notranslate"><span class="pre">UMBP_FABRIC_HOST_DEVICE</span></code> alone.</p></td>
+</tr>
 </tbody>
 </table>
 <p>Compile the kernel once per GPU architecture:</p>
@@ -249,8 +257,11 @@ ranges must tile the object.</p>
 exportable HBM, the reader sends them in <code class="docutils literal notranslate"><span class="pre">BatchPushKeys</span></code> and the owner’s GPU
 copies its tier straight into them.</p>
 <p>In both cases the caller’s memory must stay untouched until the RPC replies;
-neither call has a deadline. On the owner, an abort or a repeated commit of
-a slot waits for the copy in flight before answering.</p>
+neither call has a deadline. The owner copies for several callers side by
+side: a commit pulls all of its slots in one transfer, and the commits and
+pushes of other callers do not wait for it. An abort or a repeated commit of
+a slot still waits for the copy in flight before answering, and while an
+abort is waiting no new copy starts.</p>
 <p><strong>Ranged I/O.</strong> In <code class="docutils literal notranslate"><span class="pre">fabric_strict</span></code> a ranged read or write routed to another
 node goes straight between the caller’s registered ranges and the owner, with
 no scratch arena. In <code class="docutils literal notranslate"><span class="pre">auto</span></code> ranged calls keep the arena, whose remote leg
@@ -334,14 +345,14 @@ end to end including the control RPCs:</p>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
         <a href="umbp-numa-tier-placement.html" class="btn btn-neutral float-left" title="NUMA placement for a DRAM tier" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
-        <a href="umbp-kv-indexer-export.html" class="btn btn-neutral float-right" title="UMBP → SGLang KV Indexer" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+        <a href="umbp/native-l1-cross-tray.html" class="btn btn-neutral float-right" title="Native L1 sharing across trays" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
   <hr/>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-15.
+      <span class="lastupdated">Last updated on 2026-12-23.
       </span></p>
   </div>
 

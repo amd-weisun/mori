@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>UMBP Master Client &mdash; MORI development (c03ab4e8) documentation</title>
+  <title>UMBP Master Client &mdash; MORI development (30d76fae) documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
 
   
       <script src="../_static/jquery.js?v=5d32c60e"></script>
       <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../_static/documentation_options.js?v=62703c6c"></script>
+      <script src="../_static/documentation_options.js?v=9d7eafc2"></script>
       <script src="../_static/doctools.js?v=9bcbadda"></script>
       <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/js/theme.js"></script>
@@ -64,6 +64,8 @@
 <li class="toctree-l1"><a class="reference internal" href="../fused-gemm-ag.html">GEMM + all-gather</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../fused-ag-gemm.html">All-gather + GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../fused-a2a-gemm.html">All-to-all + GEMM</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fused-mega-moe.html">Dispatch + MoE + combine</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../fused-hooks.html">Attaching your own GEMM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../fused-tests-and-benchmarks.html">Tests and benchmarks</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">MORI-SHMEM</span></p>
@@ -89,13 +91,17 @@
 <li class="toctree-l1"><a class="reference internal" href="../umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-ualink-fabric.html">UALink fabric</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp/native-l1-cross-tray.html">Native L1 cross-tray sharing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp/multipart-fabric-dram.html">Multipart FABRIC DRAM pools</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp/l1-writeback-reservations.html">L1 writeback reservations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp-pool-rules.html">Pool rules: per-pool management policy</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../umbp-pool-rules-tuning.html">Tuning pool rules</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-monitoring.html">Monitoring</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-simulation.html">Simulation</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../umbp-calibration.html">Calibration</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../umbp/native-l1-cross-tray.html">Native L1 sharing across trays</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Tools</span></p>
 <ul>
@@ -125,7 +131,6 @@
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="../MORI_JIT_ARCHITECTURE.html">JIT compilation framework</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../MORI_JIT_V2_DESIGN.html">JIT v2 (in Chinese)</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../MORI-UMBP-SINGLE-NODE-GUIDE.html">UMBP single-node smoke test</a></li>
 </ul>
 
         </div>
@@ -176,10 +181,10 @@ event forwarding normally uses the distributed UMBP client owned by
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span># After cmake build
 build/src/umbp/umbp_master
 
-# Inside an installed wheel (auto-detected by UMBPMasterClient)
-python/mori/umbp_master
+# Importing mori.umbp discovers this binary under site-packages
+mori/umbp_master
 
-# Override at runtime
+# Set the override before importing mori.umbp
 export UMBP_MASTER_BIN=/path/to/umbp_master
 </pre></div>
 </div>
@@ -235,10 +240,9 @@ cmake<span class="w"> </span>..<span class="w"> </span>-DBUILD_UMBP<span class="
 make<span class="w"> </span>-j<span class="k">$(</span>nproc<span class="k">)</span><span class="w"> </span>umbp_master
 </pre></div>
 </div>
-<p>The Python <code class="docutils literal notranslate"><span class="pre">mori.umbp</span></code> package auto-detects <code class="docutils literal notranslate"><span class="pre">umbp_master</span></code> packaged inside the
-wheel and exports <code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code> to that path (see
-<code class="docutils literal notranslate"><span class="pre">mori/python/mori/umbp/__init__.py::_configure_packaged_umbp_master</span></code>). Set
-<code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code> explicitly to point at a custom build.</p>
+<p>Importing <code class="docutils literal notranslate"><span class="pre">mori.umbp</span></code> sets <code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code> to the executable
+<code class="docutils literal notranslate"><span class="pre">umbp_master</span></code> bundled in the wheel when available. To use a custom
+build, set <code class="docutils literal notranslate"><span class="pre">UMBP_MASTER_BIN</span></code> before importing the package.</p>
 <hr class="docutils" />
 <p><strong>Imports:</strong></p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">mori.cpp</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
@@ -1013,7 +1017,7 @@ python<span class="w"> </span>examples/umbp/umbp_master_client_demo.py
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-12-15.
+      <span class="lastupdated">Last updated on 2026-12-23.
       </span></p>
   </div>
 
