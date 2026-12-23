@@ -483,6 +483,25 @@ void SSDTier::CollectReclaimableLocked(uint64_t segment_id, std::vector<segment:
   if (index_.TakeSegment(segment_id, &seg)) doomed->push_back(std::move(seg));
 }
 
+void SSDTier::PinOnceLocked(uint64_t segment_id, uint64_t value_offset,
+                           std::vector<uint64_t>* pinned) {
+  // The offset_allocator layout pins each record, so each key keeps its own pin.
+  if (offset_allocator_layout()) {
+    PinLocked(segment_id, value_offset, pinned);
+    return;
+  }
+  // One pin per segment per batch: a batch of small objects shares a handful of
+  // segments, and every pin is matched by an unpin and a reclaim check.  A
+  // repeat pin is still correct (each entry is unpinned once), so the search is
+  // bounded for batches that span many segments.
+  constexpr size_t kMaxPinScan = 32;
+  if (!pinned->empty() && pinned->back() == segment_id) return;
+  if (pinned->size() < kMaxPinScan &&
+      std::find(pinned->begin(), pinned->end(), segment_id) != pinned->end())
+    return;
+  PinLocked(segment_id, value_offset, pinned);
+}
+
 void SSDTier::UnpinLocked(const std::vector<uint64_t>& pinned, std::vector<segment::Meta>* doomed) {
   if (offset_allocator_layout()) {
     if (!records_) return;
@@ -845,7 +864,7 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
 
   std::vector<ReadLookup> lookups;
   lookups.reserve(keys.size());
-  // One pin per lookup, held until the reads land (see ReadIntoPtr).
+  // One pin per segment, held until the reads land (see ReadIntoPtr).
   std::vector<uint64_t> pinned;
   ScopeExit release([&] { ReleasePins(pinned); });
 
@@ -867,8 +886,8 @@ std::vector<bool> SSDTier::ReadBatchIntoPtr(const std::vector<std::string>& keys
       if (sizes[i] != meta->size) continue;
       auto* seg = GetSegmentLocked(meta->segment_id);
       if (!seg || seg->fd < 0) continue;
-      index_.TouchLRU(keys[i]);
-      PinLocked(seg->id, meta->value_offset, &pinned);
+      index_.TouchLRU(keys[i], meta);
+      PinOnceLocked(seg->id, meta->value_offset, &pinned);
 
       ReadLookup lk;
       lk.orig_idx = i;
@@ -1047,7 +1066,7 @@ std::vector<bool> SSDTier::ReadBatchRangesIntoPtr(
   };
   std::vector<KeyLocation> located;
   located.reserve(n);
-  // Held until the reads land (see ReadIntoPtr).
+  // One pin per segment, held until the reads land (see ReadIntoPtr).
   std::vector<uint64_t> pinned;
   ScopeExit release([&] { ReleasePins(pinned); });
 
@@ -1063,8 +1082,8 @@ std::vector<bool> SSDTier::ReadBatchRangesIntoPtr(
       if (!meta) continue;
       auto* seg = GetSegmentLocked(meta->segment_id);
       if (!seg || seg->fd < 0) continue;
-      index_.TouchLRU(keys[i]);
-      PinLocked(seg->id, meta->value_offset, &pinned);
+      index_.TouchLRU(keys[i], meta);
+      PinOnceLocked(seg->id, meta->value_offset, &pinned);
       located.push_back({i, seg->fd, meta->value_offset, meta->size});
     }
     plan_ms = ssdperf::MsSince(t_locked);

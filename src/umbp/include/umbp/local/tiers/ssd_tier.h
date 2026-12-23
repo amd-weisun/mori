@@ -174,6 +174,9 @@ class SSDTier : public TierBackend {
   // If `segment_id` can be deleted, moves it from the index into `doomed`.  An
   // emptied active segment is rolled past first.
   void CollectReclaimableLocked(uint64_t segment_id, std::vector<segment::Meta>* doomed);
+  // PinLocked, except that in the segmented-log layout a batch pins each
+  // segment once.  mu_ held.
+  void PinOnceLocked(uint64_t segment_id, uint64_t value_offset, std::vector<uint64_t>* pinned);
   // Drops the pins a read or write took, collecting segments that were waiting
   // only on them.
   void UnpinLocked(const std::vector<uint64_t>& pinned, std::vector<segment::Meta>* doomed);

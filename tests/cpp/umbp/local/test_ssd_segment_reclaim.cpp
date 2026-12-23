@@ -27,6 +27,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -39,6 +40,7 @@
 #include <vector>
 
 #include "umbp/local/tiers/segment/segment_format.h"
+#include "umbp/local/tiers/segment/segment_index.h"
 #include "umbp/local/tiers/sharded_ssd_tier.h"
 #include "umbp/local/tiers/ssd_tier.h"
 
@@ -560,6 +562,104 @@ TEST_F(SegmentReclaimTest, TouchesRaceReadsEvictionsAndWrites) {
   EXPECT_GT(touches.load(), 0u);
   EXPECT_GT(tier->SpaceStats().files_deleted, 10u) << "the test did not churn segments";
   for (const auto& key : tier->GetLRUCandidates(1000)) EXPECT_TRUE(tier->Exists(key)) << key;
+}
+
+// A batch read pins each segment it reads from until its reads land.  A batch
+// that spans more segments than the pin search covers pins some segments more
+// than once; every pin must still be dropped, or those segments are never
+// deleted.  Keys are read interleaved across 40 segments, so consecutive
+// entries never share a segment.
+TEST_F(SegmentReclaimTest, BatchReadsAcrossManySegmentsDropEveryPin) {
+  constexpr int kSegments = 40;
+  constexpr int kKeys = kSegments * static_cast<int>(kPerSegment);
+  auto tier = MakeTier(/*capacity=*/128 * kMiB, /*segment=*/1 * kMiB);
+  for (int i = 0; i < kKeys; ++i) ASSERT_TRUE(Write(*tier, i));
+  ASSERT_EQ(SegmentFiles(), static_cast<size_t>(kSegments));
+
+  std::vector<int> order;
+  for (int r = 0; r < static_cast<int>(kPerSegment); ++r) {
+    for (int seg = 0; seg < kSegments; ++seg) order.push_back(seg * static_cast<int>(kPerSegment) + r);
+  }
+
+  std::vector<std::string> keys;
+  std::vector<std::vector<char>> whole(order.size(), std::vector<char>(kValue));
+  std::vector<uintptr_t> dsts;
+  std::vector<size_t> sizes(order.size(), kValue);
+  for (size_t j = 0; j < order.size(); ++j) {
+    keys.push_back(Key(order[j]));
+    dsts.push_back(reinterpret_cast<uintptr_t>(whole[j].data()));
+  }
+  const auto ok = tier->ReadBatchIntoPtr(keys, dsts, sizes);
+  for (size_t j = 0; j < order.size(); ++j) {
+    ASSERT_TRUE(ok[j]) << keys[j];
+    ASSERT_EQ(whole[j], ValueFor(order[j])) << keys[j];
+  }
+
+  // Ranged batch: the head and tail of every value.
+  constexpr size_t kHead = 4096, kTail = 8192;
+  std::vector<std::vector<char>> heads(order.size(), std::vector<char>(kHead));
+  std::vector<std::vector<char>> tails(order.size(), std::vector<char>(kTail));
+  std::vector<std::vector<uintptr_t>> range_dsts;
+  std::vector<std::vector<size_t>> range_sizes, range_offsets;
+  for (size_t j = 0; j < order.size(); ++j) {
+    range_dsts.push_back({reinterpret_cast<uintptr_t>(heads[j].data()),
+                          reinterpret_cast<uintptr_t>(tails[j].data())});
+    range_sizes.push_back({kHead, kTail});
+    range_offsets.push_back({0, kValue - kTail});
+  }
+  const auto ranged_ok = tier->ReadBatchRangesIntoPtr(keys, range_dsts, range_sizes, range_offsets);
+  for (size_t j = 0; j < order.size(); ++j) {
+    ASSERT_TRUE(ranged_ok[j]) << keys[j];
+    const auto v = ValueFor(order[j]);
+    ASSERT_TRUE(std::equal(heads[j].begin(), heads[j].end(), v.begin())) << keys[j];
+    ASSERT_TRUE(std::equal(tails[j].begin(), tails[j].end(), v.end() - kTail)) << keys[j];
+  }
+
+  // With no pin left, emptying a sealed segment deletes it.
+  constexpr int kEmptied = kSegments - 2;
+  for (int i = 0; i < kEmptied * static_cast<int>(kPerSegment); ++i) ASSERT_TRUE(tier->Evict(Key(i)));
+  EXPECT_EQ(tier->SpaceStats().files_deleted, static_cast<uint64_t>(kEmptied))
+      << "a segment a batch read pinned was not deleted";
+  EXPECT_EQ(SegmentFiles(), static_cast<size_t>(kSegments - kEmptied));
+}
+
+// Touching a key moves its one recency entry to the front and stamps it and
+// its segment with a fresh tick, whether or not the caller already found its
+// metadata.
+TEST(SegmentIndexLru, TouchMovesTheKeysOneEntryToTheFront) {
+  segment::Index index;
+  segment::Meta seg;
+  seg.id = 7;
+  index.InsertSegment(seg);
+  const std::vector<std::string> names = {"a", "b", "c"};
+  for (size_t i = 0; i < names.size(); ++i) {
+    segment::KeyMeta meta;
+    meta.segment_id = 7;
+    meta.generation = i + 1;
+    meta.disk_bytes = 4096;
+    index.RecordRecoveredEntry(names[i], meta);
+  }
+  using Order = std::vector<std::string>;
+  ASSERT_EQ(index.GetLRUCandidates(10), (Order{"a", "b", "c"}));  // coldest first
+
+  segment::KeyMeta* a = index.FindKey("a");
+  ASSERT_NE(a, nullptr);
+  const uint64_t before = a->last_access;
+  index.TouchLRU("a", a);
+  EXPECT_EQ(index.GetLRUCandidates(10), (Order{"b", "c", "a"}));
+  EXPECT_GT(a->last_access, before);
+  EXPECT_EQ(index.FindSegment(7)->last_access, a->last_access);
+
+  index.TouchLRU("b");
+  EXPECT_EQ(index.GetLRUCandidates(10), (Order{"c", "a", "b"}));
+  EXPECT_GT(index.FindKey("b")->last_access, a->last_access);
+  EXPECT_EQ(index.GetLRUKey(), "c");
+
+  // A key with no metadata still enters the recency list, once.
+  index.TouchLRU("ghost", nullptr);
+  index.TouchLRU("ghost", nullptr);
+  EXPECT_EQ(index.GetLRUCandidates(10), (Order{"c", "a", "b", "ghost"}));
+  EXPECT_EQ(index.FindSegment(7)->last_access, index.FindKey("b")->last_access);
 }
 
 }  // namespace
