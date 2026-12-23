@@ -28,18 +28,25 @@
 namespace mori::umbp::segment {
 
 void Index::TouchLRU(const std::string& key) {
+  auto meta = key_meta_.find(key);
+  TouchLRU(key, meta == key_meta_.end() ? nullptr : &meta->second);
+}
+
+void Index::TouchLRU(const std::string& key, KeyMeta* meta) {
   auto it = lru_map_.find(key);
   if (it != lru_map_.end()) {
-    lru_list_.erase(it->second);
+    // Move the node to the front: no new node, no copy of the key, and the
+    // map's iterator stays valid.  Every read of a key comes through here.
+    lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+  } else {
+    lru_list_.push_front(key);
+    lru_map_.emplace(key, lru_list_.begin());
   }
-  lru_list_.push_front(key);
-  lru_map_[key] = lru_list_.begin();
 
-  auto meta = key_meta_.find(key);
-  if (meta == key_meta_.end()) return;
+  if (meta == nullptr) return;
   const uint64_t tick = ++access_tick_;
-  meta->second.last_access = tick;
-  auto seg = segments_.find(meta->second.segment_id);
+  meta->last_access = tick;
+  auto seg = segments_.find(meta->segment_id);
   if (seg != segments_.end()) seg->second.last_access = tick;
 }
 

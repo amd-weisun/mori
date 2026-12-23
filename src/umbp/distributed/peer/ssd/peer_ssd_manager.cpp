@@ -164,7 +164,10 @@ std::optional<RecordLocation> PeerSsdManager::LocateRecord(const std::string& ke
 
 void PeerSsdManager::TouchLocked(const std::string& key) {
   auto it = owned_.find(key);
-  if (it == owned_.end()) return;
+  if (it != owned_.end()) TouchLocked(it);
+}
+
+void PeerSsdManager::TouchLocked(std::unordered_map<std::string, OwnedEntry>::iterator it) {
   lru_.splice(lru_.begin(), lru_, it->second.lru_it);  // move-to-front; iterator stays valid
   it->second.lru_it = lru_.begin();
   it->second.used = std::chrono::steady_clock::now();
@@ -611,6 +614,10 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
   // Our own entry in a leader's fan-out list, for the keys we follow.  Kept
   // per-request because the leader swaps its list out of the episode on seal.
   std::vector<std::shared_ptr<FollowerTarget>> my_targets(keys.size());
+  // Each key's in-flight slot.  It stays put while this call holds a ref on it
+  // (the map erases a slot only when its refs reach zero, and every unpin is
+  // paired with a pin), so later passes use it instead of hashing the key again.
+  std::vector<InflightRead*> slots(keys.size(), nullptr);
   todo.reserve(keys.size());
   // dup = requests that found an identical read already in flight;
   // merged = those actually served without touching the drive;
@@ -625,7 +632,8 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
     std::lock_guard<std::mutex> lock(mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
       auto it = owned_.find(keys[i]);
-      if (it == owned_.end() || evicting_.count(keys[i]) != 0) {
+      // evicting_ is almost always empty: skip hashing the key against it.
+      if (it == owned_.end() || (!evicting_.empty() && evicting_.count(keys[i]) != 0)) {
         metrics_.read_not_found.fetch_add(1, std::memory_order_relaxed);
         continue;  // stays kNotFound
       }
@@ -648,6 +656,7 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
       out[i].size = size;
       auto& slot = inflight_reads_[keys[i]];
       if (!slot) slot = std::make_unique<InflightRead>();
+      slots[i] = slot.get();
       const int prior = slot->refs++;
       // A split's second window is the same reader as its first: dup, merged
       // and lead count readers, so it is accounted with that first window.
@@ -758,8 +767,7 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
       fanouts[j].swap(ep->followers);
       // Retire the episode so the next arrival starts a fresh one rather than
       // attaching to a read that is already past its snapshot.
-      auto it = inflight_reads_.find(keys[todo[j]]);
-      if (it != inflight_reads_.end()) it->second->Retire(ep);
+      slots[todo[j]]->Retire(ep);
     }
   }
   // Deliver outside the lock: holding mutex_ across a page-sized memcpy would
@@ -810,26 +818,28 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
   uint64_t read_bytes = 0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto release = [&](const std::string& key, bool landed) {
-      auto rit = inflight_reads_.find(key);
-      if (rit != inflight_reads_.end() && --rit->second->refs <= 0) inflight_reads_.erase(rit);
-      if (landed && owned_.find(key) != owned_.end()) TouchLocked(key);
+    auto release = [&](size_t i, bool landed) {
+      if (--slots[i]->refs <= 0) inflight_reads_.erase(keys[i]);
+      if (!landed) return;
+      auto oit = owned_.find(keys[i]);  // an eviction may have raced the read
+      if (oit != owned_.end()) TouchLocked(oit);
     };
-    for (size_t j = 0; j < todo.size(); ++j) release(keys[todo[j]], ok[j]);
-    for (size_t w = 0; w < waits.size(); ++w) release(keys[waits[w]], wait_ok[w]);
+    for (size_t j = 0; j < todo.size(); ++j) release(todo[j], ok[j]);
+    for (size_t w = 0; w < waits.size(); ++w) release(waits[w], wait_ok[w]);
     if (inflight_reads_.empty()) reads_drained_cv_.notify_all();
   }
 
   // read_ok / read_error (like read_not_found above) count batch entries, not
   // readers: a follower's entry and a key repeated in a batch count separately,
   // so a split read counts once per window.  Lead, dup and merged count readers.
+  uint64_t read_ok = 0;  // added once below, not one shared atomic per key
   auto record = [&](size_t i, bool landed, bool from_device) {
     if (landed) {
       out[i].status = SsdReadStatus::kOk;
       // read_bytes is device traffic only, so merged reads are excluded — the
       // counter stays a true measure of what the drive moved.
       if (from_device) read_bytes += wants[i].length;
-      metrics_.read_ok.fetch_add(1, std::memory_order_relaxed);
+      ++read_ok;
     } else {
       // Failed device or follower reads of owned keys return kError.
       out[i].status = SsdReadStatus::kError;
@@ -840,6 +850,7 @@ std::vector<SsdReadOutcome> PeerSsdManager::PrepareReadBatch(
   };
   for (size_t j = 0; j < todo.size(); ++j) record(todo[j], ok[j], /*from_device=*/true);
   for (size_t w = 0; w < waits.size(); ++w) record(waits[w], wait_ok[w], /*from_device=*/false);
+  metrics_.read_ok.fetch_add(read_ok, std::memory_order_relaxed);
   metrics_.read_bytes.fetch_add(read_bytes, std::memory_order_relaxed);
   release_ms = ssdperf::MsSince(t_release);
 
